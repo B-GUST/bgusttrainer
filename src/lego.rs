@@ -15,6 +15,8 @@ pub enum LegoBlock {
     LinearRegression(LinearRegressionBlock),
     LogisticRegression(LogisticRegressionBlock),
     SentimentAnalysis(SentimentAnalysisBlock),
+    CosineSimilarity(CosineSimilarityBlock),
+    Dqn(DqnBlock),
 }
 
 impl LegoBlock {
@@ -26,6 +28,8 @@ impl LegoBlock {
             LegoBlock::LinearRegression(b) => b.block_type(),
             LegoBlock::LogisticRegression(b) => b.block_type(),
             LegoBlock::SentimentAnalysis(b) => b.block_type(),
+            LegoBlock::CosineSimilarity(b) => b.block_type(),
+            LegoBlock::Dqn(b) => b.block_type(),
         }
     }
 
@@ -44,6 +48,8 @@ impl LegoBlock {
             LegoBlock::LinearRegression(b) => b.execute(config, df, mlflow, run_id, device).await,
             LegoBlock::LogisticRegression(b) => b.execute(config, df, mlflow, run_id, device).await,
             LegoBlock::SentimentAnalysis(b) => b.execute(config, df, mlflow, run_id, device).await,
+            LegoBlock::CosineSimilarity(b) => b.execute(config, df, mlflow, run_id, device).await,
+            LegoBlock::Dqn(b) => b.execute(config, df, mlflow, run_id, device).await,
         }
     }
 }
@@ -498,4 +504,156 @@ impl MambaBlock {
         Ok(())
     }
 }
+
+// ==========================================
+// 7. Bloque LEGO: Similitud de Coseño
+// ==========================================
+pub struct CosineSimilarityBlock;
+
+impl CosineSimilarityBlock {
+    pub fn block_type(&self) -> &'static str {
+        "CosineSimilarity"
+    }
+
+    pub async fn execute(
+        &self,
+        config: &Value,
+        df: &DataFrame,
+        mlflow: &MlflowClient,
+        run_id: &str,
+        _device: &WgpuDevice,
+    ) -> Result<()> {
+        println!("🧱 [LEGO: CosineSimilarity] Calculando similitud de coseno...");
+
+        let default_ref = vec![101u32, 102u32, 2030u32, 3400u32, 5000u32, 1200u32, 1500u32];
+        let ref_vector: Vec<u32> = match config["reference_tokens"].as_array() {
+            Some(arr) => arr.iter().flat_map(|v| v.as_u64().map(|n| n as u32)).collect(),
+            None => default_ref,
+        };
+
+        let tokens_col = df.column("tokens")?;
+        let list_ca = tokens_col.list()?;
+        if list_ca.is_empty() {
+            return Err(anyhow!("No tokens column found to model"));
+        }
+        let inner_series = list_ca.get_as_series(0).ok_or_else(|| anyhow!("Empty tokens row"))?;
+        let tokens_vec: Vec<u32> = inner_series.u32()?.into_iter().flatten().collect();
+
+        use std::collections::HashMap;
+        let mut doc_freq = HashMap::new();
+        for &t in &tokens_vec {
+            *doc_freq.entry(t).or_insert(0.0f64) += 1.0;
+        }
+
+        let mut ref_freq = HashMap::new();
+        for &t in &ref_vector {
+            *ref_freq.entry(t).or_insert(0.0f64) += 1.0;
+        }
+
+        let mut all_tokens: std::collections::HashSet<u32> = doc_freq.keys().cloned().collect();
+        for k in ref_freq.keys() {
+            all_tokens.insert(*k);
+        }
+
+        let mut dot_product = 0.0;
+        let mut norm_doc = 0.0;
+        let mut norm_ref = 0.0;
+
+        for &token in &all_tokens {
+            let val_doc = doc_freq.get(&token).cloned().unwrap_or(0.0);
+            let val_ref = ref_freq.get(&token).cloned().unwrap_or(0.0);
+
+            dot_product += val_doc * val_ref;
+            norm_doc += val_doc * val_doc;
+            norm_ref += val_ref * val_ref;
+        }
+
+        let similarity = if norm_doc == 0.0 || norm_ref == 0.0 {
+            0.0
+        } else {
+            dot_product / (norm_doc.sqrt() * norm_ref.sqrt())
+        };
+
+        println!("🎉 [LEGO: CosineSimilarity] Similitud calculada: {:.6}", similarity);
+
+        mlflow.log_metric(run_id, "cosine_similarity_score", similarity, 1).await?;
+        mlflow.set_tag(run_id, "cosine_status", "Success").await?;
+
+        Ok(())
+    }
+}
+
+// ==========================================
+// 8. Bloque LEGO: DQN (Aprendizaje por Refuerzo)
+// ==========================================
+pub struct DqnBlock;
+
+impl DqnBlock {
+    pub fn block_type(&self) -> &'static str {
+        "DQN"
+    }
+
+    pub async fn execute(
+        &self,
+        config: &Value,
+        _df: &DataFrame,
+        mlflow: &MlflowClient,
+        run_id: &str,
+        _device: &WgpuDevice,
+    ) -> Result<()> {
+        println!("🧱 [LEGO: DQN] Optimizando agente de navegación (RL)...");
+
+        let alpha = config["learning_rate"].as_f64().unwrap_or(0.1);
+        let gamma = config["gamma"].as_f64().unwrap_or(0.9);
+        let episodes = config["episodes"].as_i64().unwrap_or(100) as usize;
+
+        mlflow.log_parameter(run_id, "dqn_alpha", &alpha.to_string()).await?;
+        mlflow.log_parameter(run_id, "dqn_gamma", &gamma.to_string()).await?;
+
+        let num_states = 5;
+        let num_actions = 3;
+        let mut q_table = vec![vec![0.0f64; num_actions]; num_states];
+
+        let transitions = vec![
+            (0, 0, 10.0, 1),
+            (1, 0, -5.0, 2),
+            (2, 2, 5.0, 0),
+            (1, 1, 1.0, 0),
+            (0, 1, -1.0, 0),
+        ];
+
+        let mut epoch_loss = 0.0;
+
+        for episode in 1..=episodes {
+            let mut total_delta = 0.0;
+
+            for &(s, a, r, s_next) in &transitions {
+                let max_next_q = q_table[s_next].iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let target = r + gamma * max_next_q;
+                
+                let old_q = q_table[s][a];
+                let new_q = old_q + alpha * (target - old_q);
+                q_table[s][a] = new_q;
+
+                total_delta += (target - old_q).abs();
+            }
+
+            epoch_loss = total_delta / transitions.len() as f64;
+
+            if episode % 20 == 0 || episode == episodes {
+                println!("📈 [LEGO: DQN] Episodio {}/{} - Pérdida Q: {:.6}", episode, episodes, epoch_loss);
+                mlflow.log_metric(run_id, "dqn_q_loss", epoch_loss, episode as i64).await?;
+            }
+        }
+
+        let avg_q = q_table.iter().flatten().sum::<f64>() / (num_states * num_actions) as f64;
+        println!("🎉 [LEGO: DQN] Optimización de políticas completada. Promedio de tabla Q: {:.4}", avg_q);
+        
+        mlflow.log_metric(run_id, "dqn_average_q_value", avg_q, 1).await?;
+        mlflow.set_tag(run_id, "dqn_status", "Success").await?;
+
+        Ok(())
+    }
+}
+
 

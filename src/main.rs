@@ -7,7 +7,7 @@ use rdkafka::consumer::{Consumer as KafkaConsumer, StreamConsumer};
 use rdkafka::config::ClientConfig;
 use rdkafka::message::Message;
 use crate::mlflow::MlflowClient;
-use crate::lego::{LegoBlock, BertBlock, MambaBlock, MonteCarloBlock, LinearRegressionBlock, LogisticRegressionBlock, SentimentAnalysisBlock};
+use crate::lego::{LegoBlock, BertBlock, MambaBlock, MonteCarloBlock, LinearRegressionBlock, LogisticRegressionBlock, SentimentAnalysisBlock, CosineSimilarityBlock, DqnBlock};
 use burn::backend::wgpu::WgpuDevice;
 use polars::prelude::*;
 use std::fs::File;
@@ -155,6 +155,8 @@ async fn execute_training(
             "LinearRegression" => LegoBlock::LinearRegression(LinearRegressionBlock),
             "LogisticRegression" => LegoBlock::LogisticRegression(LogisticRegressionBlock),
             "SentimentAnalysis" => LegoBlock::SentimentAnalysis(SentimentAnalysisBlock),
+            "CosineSimilarity" => LegoBlock::CosineSimilarity(CosineSimilarityBlock),
+            "DQN" => LegoBlock::Dqn(DqnBlock),
             _ => {
                 println!("⚠️ [TRAINER] Block type '{}' is not registered. Skipping.", block_type);
                 continue;
