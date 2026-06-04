@@ -358,9 +358,12 @@ impl SentimentAnalysisBlock {
     ) -> Result<()> {
         println!("🧱 [LEGO: SentimentAnalysis] Clasificando polaridad emocional...");
 
-        let domain = config["domain"].as_str().unwrap_or("general");
-        println!("💼 Dominio de análisis: {}", domain);
+        // 1. Cargar el tokenizer para decodificar de forma local
+        let tokenizer_path = config["tokenizer_path"].as_str().unwrap_or("models/SmolLM2/tokenizer.json");
+        let tokenizer = tokenizers::Tokenizer::from_file(tokenizer_path)
+            .map_err(|e| anyhow!("Fallo al cargar tokenizer local en ({}): {}", tokenizer_path, e))?;
 
+        // 2. Extraer y decodificar tokens
         let tokens_col = df.column("tokens")?;
         let list_ca = tokens_col.list()?;
         if list_ca.is_empty() {
@@ -369,22 +372,60 @@ impl SentimentAnalysisBlock {
         let inner_series = list_ca.get_as_series(0).ok_or_else(|| anyhow!("Empty tokens row"))?;
         let tokens_vec: Vec<u32> = inner_series.u32()?.into_iter().flatten().collect();
 
-        let mean = tokens_vec.iter().sum::<u32>() as f64 / tokens_vec.len() as f64;
-        let variance: f64 = tokens_vec.iter().map(|&x| (x as f64 - mean) * (x as f64 - mean)).sum::<f64>() / tokens_vec.len() as f64;
-        let std_dev = variance.sqrt();
+        let decoded_text = tokenizer.decode(&tokens_vec, true)
+            .map_err(|e| anyhow!("Fallo decodificación de tokens: {}", e))?;
+        println!("📝 [LEGO: SentimentAnalysis] Texto decodificado exitosamente ({} caracteres).", decoded_text.len());
 
-        let (sentiment, score) = if std_dev > 100.0 {
-            ("Positivo", 0.88f64)
-        } else if std_dev > 40.0 {
-            ("Neutral", 0.52f64)
-        } else {
-            ("Formal / Negativo", 0.24f64)
+        // 3. Diccionarios de palabras clave (configurables o por defecto)
+        let default_positive = vec!["excelente", "bueno", "exito", "ganancia", "aprobar", "positivo", "success", "good", "great", "perfect"];
+        let default_negative = vec!["malo", "error", "perdida", "rechazar", "falla", "negativo", "fail", "bad", "loss", "decline", "exceeds"];
+
+        let positive_words: Vec<String> = match config["positive_words"].as_array() {
+            Some(arr) => arr.iter().flat_map(|v| v.as_str().map(|s| s.to_lowercase())).collect(),
+            None => default_positive.iter().map(|&s| s.to_string()).collect(),
         };
 
-        println!("🎉 [LEGO: SentimentAnalysis] Predicción Promedio: {} (Score: {:.2})", sentiment, score);
+        let negative_words: Vec<String> = match config["negative_words"].as_array() {
+            Some(arr) => arr.iter().flat_map(|v| v.as_str().map(|s| s.to_lowercase())).collect(),
+            None => default_negative.iter().map(|&s| s.to_string()).collect(),
+        };
+
+        // 4. Conteo de términos
+        let text_lower = decoded_text.to_lowercase();
+        let mut pos_count = 0;
+        let mut neg_count = 0;
+
+        for word in &positive_words {
+            pos_count += text_lower.matches(word).count();
+        }
+        for word in &negative_words {
+            neg_count += text_lower.matches(word).count();
+        }
+
+        // 5. Calcular Score y Sentimiento
+        let total_hits = pos_count + neg_count;
+        let (sentiment, score) = if total_hits == 0 {
+            ("Neutral", 0.5f64)
+        } else {
+            let diff = pos_count as f64 - neg_count as f64;
+            let ratio = diff / total_hits as f64;
+            let confidence = (ratio + 1.0) / 2.0;
+            if ratio > 0.1 {
+                ("Positivo", confidence)
+            } else if ratio < -0.1 {
+                ("Negativo", confidence)
+            } else {
+                ("Neutral", 0.5)
+            }
+        };
+
+        println!("🎉 [LEGO: SentimentAnalysis] Clasificación: {} (Confianza: {:.2}, Positivas: {}, Negativas: {})", 
+            sentiment, score, pos_count, neg_count);
 
         mlflow.log_parameter(run_id, "sentiment_predicted", sentiment).await?;
-        mlflow.log_metric(run_id, "sentiment_confidence_score", score, 1).await?;
+        mlflow.log_metric(run_id, "sentiment_confidence", score, 1).await?;
+        mlflow.log_metric(run_id, "sentiment_pos_hits", pos_count as f64, 1).await?;
+        mlflow.log_metric(run_id, "sentiment_neg_hits", neg_count as f64, 1).await?;
         mlflow.set_tag(run_id, "sentiment_status", "Success").await?;
 
         Ok(())
