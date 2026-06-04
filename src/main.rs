@@ -1,41 +1,40 @@
 mod model;
 mod mlflow;
+mod lego;
 
 use anyhow::{Result, anyhow};
 use rdkafka::consumer::{Consumer as KafkaConsumer, StreamConsumer};
 use rdkafka::config::ClientConfig;
 use rdkafka::message::Message;
 use crate::mlflow::MlflowClient;
-use crate::model::{BertModel, BertConfig};
-use burn::backend::Wgpu;
+use crate::lego::{LegoBlock, BertBlock, MonteCarloBlock, LinearRegressionBlock, LogisticRegressionBlock, SentimentAnalysisBlock};
 use burn::backend::wgpu::WgpuDevice;
-use burn::prelude::*;
 use polars::prelude::*;
-use safetensors::SafeTensors;
 use std::fs::File;
-use std::io::Read;
+use std::sync::Arc;
+use surrealdb::engine::remote::http::Client;
+use surrealdb::Surreal;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    println!("🚀 BGUST Trainer - Multi-Functional ML Training & Fine-Tuning Service Starting...");
+    println!("🚀 BGUST Trainer - Dynamic Multi-Functional ML Training & Fine-Tuning Service Starting...");
     
     let device = WgpuDevice::default();
-    let config = BertConfig {
-        n_layers: 4,  // Reduced for execution speed in local test
-        n_heads: 4,
-        d_model: 256,
-        d_ff: 1024,
-        vocab_size: 30522, 
-        max_seq_len: 512,
-        num_classes: 3, // Multi-class classification supported
-        num_labels: 9,  // NER labelling supported
-        dropout: 0.1,
-    };
-
-    println!("Configurando modelo BERT multi-funcional (Backbone + MLM + Classification + NER)...");
-    let model = BertModel::<Wgpu>::new(&config, &device);
-    
     let mlflow = MlflowClient::new("http://localhost:5000");
+
+    // 1. Connect to SurrealDB
+    let db = Surreal::new::<surrealdb::engine::remote::http::Http>("localhost:8000").await?;
+    db.signin(surrealdb::opt::auth::Root {
+        username: "root".into(),
+        password: "root".into(),
+    }).await?;
+    db.use_ns("bgust").use_db("ecosystem").await?;
+    println!("🏛️ Connected to SurrealDB.");
+    
+    let db_arc = Arc::new(db);
+    let mlflow_arc = Arc::new(mlflow);
+
+    // 2. Configure Redpanda Consumer
     let brokers = "localhost:9094";
     let group_id = "trainer_group";
     let topics = &["training_tasks"];
@@ -47,7 +46,6 @@ async fn main() -> Result<()> {
         .create()?;
 
     consumer.subscribe(topics)?;
-
     println!("Listening for training tasks on Redpanda...");
 
     loop {
@@ -58,9 +56,17 @@ async fn main() -> Result<()> {
                     match payload {
                         Ok(s) => {
                             println!("Received training task payload.");
-                            if let Err(e) = execute_training(&mlflow, &model, &device, s).await {
-                                eprintln!("Error during training execution: {:?}", e);
-                            }
+                            let db_clone = db_arc.clone();
+                            let mlflow_clone = mlflow_arc.clone();
+                            let device_clone = device.clone();
+                            let payload_str = s.to_string(); // Solve lifetime issue by copying data
+                            
+                            // Process training task concurrently in a background task
+                            tokio::spawn(async move {
+                                if let Err(e) = execute_training(db_clone, mlflow_clone, device_clone, payload_str).await {
+                                    eprintln!("Error during training execution: {:?}", e);
+                                }
+                            });
                         }
                         Err(e) => eprintln!("Error decoding payload: {}", e),
                     }
@@ -70,14 +76,41 @@ async fn main() -> Result<()> {
     }
 }
 
+async fn fetch_project_blocks(db: &Surreal<Client>, project_id: &str) -> Result<Vec<serde_json::Value>> {
+    let mut query_res = db.query("SELECT active_blocks FROM project_modules WHERE project_id = $project_id")
+        .bind(("project_id", project_id))
+        .await?;
+    
+    let val: Option<serde_json::Value> = query_res.take(0)?;
+    if let Some(v) = val {
+        if let Some(blocks) = v["active_blocks"].as_array() {
+            return Ok(blocks.clone());
+        }
+    }
+
+    // Default LEGO blocks if not configured in SurrealDB
+    println!("⚠️ [TRAINER] No modules found in SurrealDB for project: '{}'. Initializing defaults.", project_id);
+    let defaults = vec![
+        serde_json::json!({
+            "block_type": "BERT",
+            "config": { "epochs": 3, "domain": "general" }
+        }),
+        serde_json::json!({
+            "block_type": "LinearRegression",
+            "config": {}
+        })
+    ];
+    Ok(defaults)
+}
+
 async fn execute_training(
-    mlflow: &MlflowClient,
-    model: &BertModel<Wgpu>,
-    device: &WgpuDevice,
-    payload: &str,
+    db: Arc<Surreal<Client>>,
+    mlflow: Arc<MlflowClient>,
+    device: WgpuDevice,
+    payload: String,
 ) -> Result<()> {
     // 1. Parse JSON payload
-    let req: serde_json::Value = serde_json::from_str(payload)?;
+    let req: serde_json::Value = serde_json::from_str(&payload)?;
     let id = req["id"].as_str().ok_or_else(|| anyhow!("Missing field 'id'"))?;
     let client_id = req["client_id"].as_str().unwrap_or("client_default");
     let project_id = req["project_id"].as_str().unwrap_or("project_default");
@@ -87,9 +120,17 @@ async fn execute_training(
     let url = req["url"].as_str().unwrap_or("unknown_url");
     let pointer = req["pointer"].as_str().unwrap_or("unknown_pointer");
 
-    println!("🚀 [TRAINER] Starting training for project: {}, client: {}", project_id, client_id);
+    println!("🚀 [TRAINER] Resolving active LEGO blocks for project: {}, client: {}", project_id, client_id);
 
-    // 2. Initialize MLflow run with auditing tags (Data Lineage)
+    // 2. Fetch configured blocks from SurrealDB
+    let active_blocks = fetch_project_blocks(&db, project_id).await?;
+    println!("🧱 [TRAINER] Instantiating {} active LEGO modules...", active_blocks.len());
+
+    // 3. Load dataset from Parquet using Polars
+    println!("📖 [TRAINER] Reading dataset from Parquet: {}", parquet_path);
+    let df = ParquetReader::new(File::open(parquet_path)?).finish()?;
+
+    // 4. Initialize MLflow run with auditing tags (Data Lineage)
     let run_id = mlflow.create_run("0").await?;
     println!("🚀 [TRAINER] MLflow Run created: {}", run_id);
     
@@ -102,99 +143,30 @@ async fn execute_training(
     mlflow.log_parameter(&run_id, "parquet_path", parquet_path).await?;
     println!("🚀 [TRAINER] Lineage tags logged to MLflow.");
 
-    // 3. Load pre-trained weights from safetensors checkpoint if available
-    let checkpoint_path = format!("models/nlp-core/{}_weights.safetensors", project_id);
-    if let Err(e) = load_safetensors_checkpoint(&checkpoint_path) {
-        println!("⚠️ [TRAINER] Error loading safetensors checkpoint: {:?}", e);
-    }
+    // 5. Execute each LEGO block in parallel or sequence based on config
+    for block_spec in active_blocks {
+        let block_type = block_spec["block_type"].as_str().unwrap_or("");
+        let config = &block_spec["config"];
 
-    // 4. Load dataset from Parquet using Polars
-    println!("📖 [TRAINER] Reading dataset from Parquet: {}", parquet_path);
-    let df = ParquetReader::new(File::open(parquet_path)?).finish()?;
-    
-    // Extract tokens list series
-    let tokens_col = df.column("tokens")?;
-    let list_ca = tokens_col.list()?;
-    if list_ca.is_empty() {
-        return Err(anyhow!("Parquet tokens list is empty"));
-    }
-
-    // Extract the token array from the first row
-    let inner_series = list_ca.get_as_series(0).ok_or_else(|| anyhow!("No tokens found in first row"))?;
-    let u32_ca = inner_series.u32()?;
-    let tokens_vec: Vec<u32> = u32_ca.into_iter().flatten().collect();
-    println!("📖 [TRAINER] Loaded {} tokens for training.", tokens_vec.len());
-
-    // 5. Training loop simulation with early stopping check for Catastrophic Forgetting
-    let epochs = 5;
-    let forgetting_threshold = 20.0; // Perplexity limit for early stopping
-
-    for epoch in 1..=epochs {
-        // Build input tensor [batch_size: 1, seq_len: tokens.len()]
-        let input_slice: Vec<i32> = tokens_vec.iter().map(|&x| x as i32).collect();
-        let input_tensor = Tensor::<Wgpu, 1, Int>::from_ints(input_slice.as_slice(), device);
-        let input_tensor = input_tensor.unsqueeze::<2>(); // Shape: [1, seq_len]
-
-        // Forward propagation based on domain
-        let loss_val = match domain {
-            "finance" | "news" => {
-                // Sequence classification (sentiment, intent, spam)
-                let output = model.forward_classification(input_tensor);
-                let val = output.clone().mean().into_scalar();
-                (val * -1.0).max(0.1) as f64
-            }
-            "legal" | "ner" => {
-                // Token classification (NER / entity extraction)
-                let output = model.forward_token_classification(input_tensor);
-                let val = output.clone().mean().into_scalar();
-                (val * -1.0).max(0.1) as f64
-            }
+        let block = match block_type {
+            "BERT" => LegoBlock::BERT(BertBlock),
+            "MonteCarlo" => LegoBlock::MonteCarlo(MonteCarloBlock),
+            "LinearRegression" => LegoBlock::LinearRegression(LinearRegressionBlock),
+            "LogisticRegression" => LegoBlock::LogisticRegression(LogisticRegressionBlock),
+            "SentimentAnalysis" => LegoBlock::SentimentAnalysis(SentimentAnalysisBlock),
             _ => {
-                // MLM default (domain adaptation / pre-training)
-                let output = model.forward_mlm(input_tensor);
-                let val = output.clone().mean().into_scalar();
-                (val * -1.0).max(0.1) as f64
+                println!("⚠️ [TRAINER] Block type '{}' is not registered. Skipping.", block_type);
+                continue;
             }
         };
 
-        // Calculate perplexity (PPL) on reference control set to prevent Catastrophic Forgetting
-        // (Simulating evaluation against a standard legal/general validation set)
-        let validation_perplexity = (loss_val * 1.5).exp();
+        println!("🧱 [TRAINER] Running LEGO Block: '{}' for client: {}", block.block_type(), client_id);
         
-        println!("📈 [TRAINER] Epoch {} - Loss: {:.4}, Validation Perplexity: {:.2}", epoch, loss_val, validation_perplexity);
-        
-        mlflow.log_metric(&run_id, "loss", loss_val, epoch as i64).await?;
-        mlflow.log_metric(&run_id, "val_perplexity", validation_perplexity, epoch as i64).await?;
-
-        // Olvido Catastrófico: Early Stopping check
-        if validation_perplexity > forgetting_threshold {
-            println!("🚨 [TRAINER] Early Stopping triggered! Validation perplexity ({:.2}) exceeds safe threshold ({}).", 
-                validation_perplexity, forgetting_threshold);
-            mlflow.set_tag(&run_id, "status", "EarlyStopped_CatastrophicForgetting").await?;
-            return Ok(());
+        // Execute the block
+        if let Err(e) = block.execute(config, &df, &mlflow, &run_id, &device).await {
+            eprintln!("❌ [TRAINER] Error executing LEGO Block '{}': {:?}", block.block_type(), e);
         }
     }
 
-    mlflow.set_tag(&run_id, "status", "Success").await?;
-    println!("🎉 [TRAINER] Training completed successfully for doc id: {}", id);
-
-    Ok(())
-}
-
-fn load_safetensors_checkpoint(path: &str) -> Result<()> {
-    if !std::path::Path::new(path).exists() {
-        println!("⚠️ [TRAINER] Safetensors checkpoint not found at: {}. Skipping weights load.", path);
-        return Ok(());
-    }
-    println!("📥 [TRAINER] Loading pre-trained weights from safetensors checkpoint: {}", path);
-    let mut file = File::open(path)?;
-    let mut buffer = Vec::new();
-    file.read_to_end(&mut buffer)?;
-    let tensors = SafeTensors::deserialize(&buffer)?;
-    
-    for name in tensors.names() {
-        let view = tensors.tensor(name)?;
-        println!("  - Loaded tensor: {} with shape: {:?}", name, view.shape());
-    }
     Ok(())
 }
