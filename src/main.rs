@@ -7,7 +7,7 @@ use rdkafka::consumer::{Consumer as KafkaConsumer, StreamConsumer};
 use rdkafka::config::ClientConfig;
 use rdkafka::message::Message;
 use crate::mlflow::MlflowClient;
-use crate::lego::{LegoBlock, BertBlock, MonteCarloBlock, LinearRegressionBlock, LogisticRegressionBlock, SentimentAnalysisBlock};
+use crate::lego::{LegoBlock, BertBlock, MambaBlock, MonteCarloBlock, LinearRegressionBlock, LogisticRegressionBlock, SentimentAnalysisBlock};
 use burn::backend::wgpu::WgpuDevice;
 use polars::prelude::*;
 use std::fs::File;
@@ -150,6 +150,7 @@ async fn execute_training(
 
         let block = match block_type {
             "BERT" => LegoBlock::BERT(BertBlock),
+            "Mamba" => LegoBlock::Mamba(MambaBlock),
             "MonteCarlo" => LegoBlock::MonteCarlo(MonteCarloBlock),
             "LinearRegression" => LegoBlock::LinearRegression(LinearRegressionBlock),
             "LogisticRegression" => LegoBlock::LogisticRegression(LogisticRegressionBlock),

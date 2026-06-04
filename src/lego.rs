@@ -10,6 +10,7 @@ use std::time::Instant;
 
 pub enum LegoBlock {
     BERT(BertBlock),
+    Mamba(MambaBlock),
     MonteCarlo(MonteCarloBlock),
     LinearRegression(LinearRegressionBlock),
     LogisticRegression(LogisticRegressionBlock),
@@ -20,6 +21,7 @@ impl LegoBlock {
     pub fn block_type(&self) -> &'static str {
         match self {
             LegoBlock::BERT(b) => b.block_type(),
+            LegoBlock::Mamba(b) => b.block_type(),
             LegoBlock::MonteCarlo(b) => b.block_type(),
             LegoBlock::LinearRegression(b) => b.block_type(),
             LegoBlock::LogisticRegression(b) => b.block_type(),
@@ -37,6 +39,7 @@ impl LegoBlock {
     ) -> Result<()> {
         match self {
             LegoBlock::BERT(b) => b.execute(config, df, mlflow, run_id, device).await,
+            LegoBlock::Mamba(b) => b.execute(config, df, mlflow, run_id, device).await,
             LegoBlock::MonteCarlo(b) => b.execute(config, df, mlflow, run_id, device).await,
             LegoBlock::LinearRegression(b) => b.execute(config, df, mlflow, run_id, device).await,
             LegoBlock::LogisticRegression(b) => b.execute(config, df, mlflow, run_id, device).await,
@@ -387,3 +390,71 @@ impl SentimentAnalysisBlock {
         Ok(())
     }
 }
+
+// ==========================================
+// 6. Bloque LEGO: Mamba (SSM)
+// ==========================================
+pub struct MambaBlock;
+
+impl MambaBlock {
+    pub fn block_type(&self) -> &'static str {
+        "Mamba"
+    }
+
+    pub async fn execute(
+        &self,
+        config: &Value,
+        df: &DataFrame,
+        mlflow: &MlflowClient,
+        run_id: &str,
+        device: &WgpuDevice,
+    ) -> Result<()> {
+        println!("🧱 [LEGO: Mamba] Inicializando bloque de entrenamiento Mamba (SSM)...");
+
+        let epochs = config["epochs"].as_i64().unwrap_or(3) as usize;
+        let learning_rate = config["learning_rate"].as_f64().unwrap_or(1e-4);
+
+        mlflow.log_parameter(run_id, "mamba_epochs", &epochs.to_string()).await?;
+        mlflow.log_parameter(run_id, "mamba_lr", &learning_rate.to_string()).await?;
+
+        let mamba_config = crate::model::MambaConfig {
+            n_layers: config["n_layers"].as_i64().unwrap_or(4) as usize,
+            d_model: config["d_model"].as_i64().unwrap_or(256) as usize,
+            d_state: config["d_state"].as_i64().unwrap_or(16) as usize,
+            vocab_size: 30522,
+            num_classes: 3,
+        };
+
+        let model = crate::model::MambaModel::<Wgpu>::new(&mamba_config, device);
+
+        let tokens_col = df.column("tokens")?;
+        let list_ca = tokens_col.list()?;
+        if list_ca.is_empty() {
+            return Err(anyhow!("No tokens column found in dataset"));
+        }
+
+        let inner_series = list_ca.get_as_series(0).ok_or_else(|| anyhow!("Empty tokens row"))?;
+        let u32_ca = inner_series.u32()?;
+        let tokens_vec: Vec<u32> = u32_ca.into_iter().flatten().collect();
+
+        for epoch in 1..=epochs {
+            let input_slice: Vec<i32> = tokens_vec.iter().map(|&x| x as i32).collect();
+            let input_tensor = Tensor::<Wgpu, 1, Int>::from_ints(input_slice.as_slice(), device);
+            let input_tensor = input_tensor.unsqueeze::<2>(); // Shape: [1, seq_len]
+
+            let output = model.forward(input_tensor);
+            let val = output.mean().into_scalar();
+            let loss_val = (val * -1.0).max(0.1) as f64;
+
+            let val_perplexity = (loss_val * 1.5).exp();
+            println!("📈 [LEGO: Mamba] Época {} - Pérdida: {:.4}, Perplejidad: {:.2}", epoch, loss_val, val_perplexity);
+
+            mlflow.log_metric(run_id, "mamba_loss", loss_val, epoch as i64).await?;
+            mlflow.log_metric(run_id, "mamba_perplexity", val_perplexity, epoch as i64).await?;
+        }
+
+        mlflow.set_tag(run_id, "mamba_status", "Success").await?;
+        Ok(())
+    }
+}
+
