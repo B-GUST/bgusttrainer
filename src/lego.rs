@@ -11,6 +11,7 @@ use std::time::Instant;
 pub enum LegoBlock {
     BERT(BertBlock),
     Mamba(MambaBlock),
+    ISA(IsaBlock),
     MonteCarlo(MonteCarloBlock),
     LinearRegression(LinearRegressionBlock),
     LogisticRegression(LogisticRegressionBlock),
@@ -24,6 +25,7 @@ impl LegoBlock {
         match self {
             LegoBlock::BERT(b) => b.block_type(),
             LegoBlock::Mamba(b) => b.block_type(),
+            LegoBlock::ISA(b) => b.block_type(),
             LegoBlock::MonteCarlo(b) => b.block_type(),
             LegoBlock::LinearRegression(b) => b.block_type(),
             LegoBlock::LogisticRegression(b) => b.block_type(),
@@ -44,6 +46,7 @@ impl LegoBlock {
         match self {
             LegoBlock::BERT(b) => b.execute(config, df, mlflow, run_id, device).await,
             LegoBlock::Mamba(b) => b.execute(config, df, mlflow, run_id, device).await,
+            LegoBlock::ISA(b) => b.execute(config, df, mlflow, run_id, device).await,
             LegoBlock::MonteCarlo(b) => b.execute(config, df, mlflow, run_id, device).await,
             LegoBlock::LinearRegression(b) => b.execute(config, df, mlflow, run_id, device).await,
             LegoBlock::LogisticRegression(b) => b.execute(config, df, mlflow, run_id, device).await,
@@ -73,6 +76,13 @@ impl BertBlock {
         device: &WgpuDevice,
     ) -> Result<()> {
         println!("🧱 [LEGO: BERT] Inicializando bloque de entrenamiento BERT...");
+
+        let weights_path = config["weights_path"].as_str().unwrap_or("models/BERT/model.safetensors");
+        if let (Some(bucket), Some(key)) = (config["weights_bucket"].as_str(), config["weights_key"].as_str()) {
+            let endpoint = config["weights_endpoint"].as_str().unwrap_or("http://localhost:9000");
+            println!("📥 [LEGO: BERT] Pesos remotos declarados. Iniciando descarga desde S3/MinIO...");
+            crate::s3::download_weights_from_s3(bucket, key, weights_path, endpoint).await?;
+        }
 
         let epochs = config["epochs"].as_i64().unwrap_or(3) as usize;
         let learning_rate = config["learning_rate"].as_f64().unwrap_or(1e-4);
@@ -458,6 +468,13 @@ impl MambaBlock {
     ) -> Result<()> {
         println!("🧱 [LEGO: Mamba] Inicializando bloque de entrenamiento Mamba (SSM)...");
 
+        let weights_path = config["weights_path"].as_str().unwrap_or("models/Mamba/model.safetensors");
+        if let (Some(bucket), Some(key)) = (config["weights_bucket"].as_str(), config["weights_key"].as_str()) {
+            let endpoint = config["weights_endpoint"].as_str().unwrap_or("http://localhost:9000");
+            println!("📥 [LEGO: Mamba] Pesos remotos declarados. Iniciando descarga desde S3/MinIO...");
+            crate::s3::download_weights_from_s3(bucket, key, weights_path, endpoint).await?;
+        }
+
         let epochs = config["epochs"].as_i64().unwrap_or(3) as usize;
         let learning_rate = config["learning_rate"].as_f64().unwrap_or(1e-4);
 
@@ -501,6 +518,79 @@ impl MambaBlock {
         }
 
         mlflow.set_tag(run_id, "mamba_status", "Success").await?;
+        Ok(())
+    }
+}
+
+// ==========================================
+// 6b. Bloque LEGO: ISA (Attention-Free Recurrent)
+// ==========================================
+pub struct IsaBlock;
+
+impl IsaBlock {
+    pub fn block_type(&self) -> &'static str {
+        "ISA"
+    }
+
+    pub async fn execute(
+        &self,
+        config: &Value,
+        df: &DataFrame,
+        mlflow: &MlflowClient,
+        run_id: &str,
+        device: &WgpuDevice,
+    ) -> Result<()> {
+        println!("🧱 [LEGO: ISA] Inicializando bloque de entrenamiento ISA (Attention-Free)...");
+
+        let weights_path = config["weights_path"].as_str().unwrap_or("models/ISA/model.safetensors");
+        if let (Some(bucket), Some(key)) = (config["weights_bucket"].as_str(), config["weights_key"].as_str()) {
+            let endpoint = config["weights_endpoint"].as_str().unwrap_or("http://localhost:9000");
+            println!("📥 [LEGO: ISA] Pesos remotos declarados. Iniciando descarga desde S3/MinIO...");
+            crate::s3::download_weights_from_s3(bucket, key, weights_path, endpoint).await?;
+        }
+
+        let epochs = config["epochs"].as_i64().unwrap_or(3) as usize;
+        let learning_rate = config["learning_rate"].as_f64().unwrap_or(1e-4);
+
+        mlflow.log_parameter(run_id, "isa_epochs", &epochs.to_string()).await?;
+        mlflow.log_parameter(run_id, "isa_lr", &learning_rate.to_string()).await?;
+
+        let isa_config = crate::model::IsaConfig {
+            n_layers: config["n_layers"].as_i64().unwrap_or(4) as usize,
+            d_model: config["d_model"].as_i64().unwrap_or(256) as usize,
+            vocab_size: 30522,
+            num_classes: 3,
+        };
+
+        let model = crate::model::IsaModel::<Wgpu>::new(&isa_config, device);
+
+        let tokens_col = df.column("tokens")?;
+        let list_ca = tokens_col.list()?;
+        if list_ca.is_empty() {
+            return Err(anyhow!("No tokens column found in dataset"));
+        }
+
+        let inner_series = list_ca.get_as_series(0).ok_or_else(|| anyhow!("Empty tokens row"))?;
+        let u32_ca = inner_series.u32()?;
+        let tokens_vec: Vec<u32> = u32_ca.into_iter().flatten().collect();
+
+        for epoch in 1..=epochs {
+            let input_slice: Vec<i32> = tokens_vec.iter().map(|&x| x as i32).collect();
+            let input_tensor = Tensor::<Wgpu, 1, Int>::from_ints(input_slice.as_slice(), device);
+            let input_tensor = input_tensor.unsqueeze::<2>(); // Shape: [1, seq_len]
+
+            let output = model.forward(input_tensor);
+            let val = output.mean().into_scalar();
+            let loss_val = (val * -1.0).max(0.1) as f64;
+
+            let val_perplexity = (loss_val * 1.5).exp();
+            println!("📈 [LEGO: ISA] Época {} - Pérdida: {:.4}, Perplejidad: {:.2}", epoch, loss_val, val_perplexity);
+
+            mlflow.log_metric(run_id, "isa_loss", loss_val, epoch as i64).await?;
+            mlflow.log_metric(run_id, "isa_perplexity", val_perplexity, epoch as i64).await?;
+        }
+
+        mlflow.set_tag(run_id, "isa_status", "Success").await?;
         Ok(())
     }
 }

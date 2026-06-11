@@ -3,58 +3,53 @@ use burn::nn::transformer::{TransformerEncoder, TransformerEncoderConfig, Transf
 use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig};
 use burn::module::Param;
 
+// ==========================================
+// Trait Común de la Forja (Backbones)
+// ==========================================
+pub trait ForgedBackbone<B: Backend> {
+    fn forward_backbone(&self, input: Tensor<B, 2, Int>) -> Tensor<B, 3>;
+    fn d_model(&self) -> usize;
+}
+
+// ==========================================
+// 1. BERT Backbone
+// ==========================================
 #[derive(Config)]
-pub struct BertConfig {
+pub struct BertBackboneConfig {
     pub n_layers: usize,
     pub n_heads: usize,
     pub d_model: usize,
     pub d_ff: usize,
     pub vocab_size: usize,
     pub max_seq_len: usize,
-    pub num_classes: usize, 
-    pub num_labels: usize,  
     #[config(default = 0.1)]
     pub dropout: f64,
 }
 
 #[derive(Module, Debug)]
-pub struct BertModel<B: Backend> {
+pub struct BertBackbone<B: Backend> {
     embedding: Embedding<B>,
     pos_embedding: Embedding<B>,
     encoder: TransformerEncoder<B>,
-    masked_lm_head: Linear<B>,
-    classification_head: Linear<B>,
-    token_classification_head: Linear<B>,
+    d_model: usize,
 }
 
-impl<B: Backend> BertModel<B> {
-    pub fn new(config: &BertConfig, device: &B::Device) -> Self {
-        let embedding = EmbeddingConfig::new(config.vocab_size, config.d_model)
-            .init(device);
-        let pos_embedding = EmbeddingConfig::new(config.max_seq_len, config.d_model)
-            .init(device);
+impl<B: Backend> BertBackbone<B> {
+    pub fn new(config: &BertBackboneConfig, device: &B::Device) -> Self {
+        let embedding = EmbeddingConfig::new(config.vocab_size, config.d_model).init(device);
+        let pos_embedding = EmbeddingConfig::new(config.max_seq_len, config.d_model).init(device);
         let encoder = TransformerEncoderConfig::new(config.d_model, config.d_ff, config.n_heads, config.n_layers)
             .with_dropout(config.dropout)
             .init(device);
-        
-        let masked_lm_head = LinearConfig::new(config.d_model, config.vocab_size)
-            .init(device);
-        let classification_head = LinearConfig::new(config.d_model, config.num_classes)
-            .init(device);
-        let token_classification_head = LinearConfig::new(config.d_model, config.num_labels)
-            .init(device);
-
         Self {
             embedding,
             pos_embedding,
             encoder,
-            masked_lm_head,
-            classification_head,
-            token_classification_head,
+            d_model: config.d_model,
         }
     }
 
-    pub fn forward_encoder(&self, input: Tensor<B, 2, Int>) -> Tensor<B, 3> {
+    pub fn forward(&self, input: Tensor<B, 2, Int>) -> Tensor<B, 3> {
         let [batch_size, seq_len] = input.dims();
         let device = input.device();
 
@@ -68,6 +63,273 @@ impl<B: Backend> BertModel<B> {
         let x = x + pos;
         self.encoder.forward(TransformerEncoderInput::new(x))
     }
+}
+
+impl<B: Backend> ForgedBackbone<B> for BertBackbone<B> {
+    fn forward_backbone(&self, input: Tensor<B, 2, Int>) -> Tensor<B, 3> {
+        self.forward(input)
+    }
+    fn d_model(&self) -> usize {
+        self.d_model
+    }
+}
+
+// ==========================================
+// 2. Mamba Backbone
+// ==========================================
+#[derive(Config)]
+pub struct MambaBackboneConfig {
+    pub n_layers: usize,
+    pub d_model: usize,
+    pub d_state: usize,
+    pub vocab_size: usize,
+}
+
+#[derive(Module, Debug)]
+pub struct MambaBackbone<B: Backend> {
+    embedding: Embedding<B>,
+    out_proj: Linear<B>,
+    dt_proj: Linear<B>,
+    a_parameter: Param<Tensor<B, 2>>, // Shape: [d_model, d_state]
+    d_model: usize,
+}
+
+impl<B: Backend> MambaBackbone<B> {
+    pub fn new(config: &MambaBackboneConfig, device: &B::Device) -> Self {
+        let embedding = EmbeddingConfig::new(config.vocab_size, config.d_model).init(device);
+        let out_proj = LinearConfig::new(config.d_model, config.d_model).init(device);
+        let dt_proj = LinearConfig::new(config.d_model, config.d_model).init(device);
+        
+        let a_tensor = Tensor::<B, 2>::zeros([config.d_model, config.d_state], device) - 1.0;
+        let a_parameter = Param::from_tensor(a_tensor);
+        
+        Self {
+            embedding,
+            out_proj,
+            dt_proj,
+            a_parameter,
+            d_model: config.d_model,
+        }
+    }
+
+    pub fn forward(&self, input: Tensor<B, 2, Int>) -> Tensor<B, 3> {
+        let [batch_size, seq_len] = input.dims();
+        let device = input.device();
+
+        let x = self.embedding.forward(input); // [batch, seq_len, d_model]
+
+        let d_model = self.a_parameter.dims()[0];
+        let d_state = self.a_parameter.dims()[1];
+        let mut h = Tensor::<B, 3>::zeros([batch_size, d_model, d_state], &device);
+        let mut y_seq = Vec::new();
+
+        for t in 0..seq_len {
+            let x_t: Tensor<B, 2> = x.clone().slice([0..batch_size, t..t+1, 0..d_model]).squeeze(1);
+
+            let dt: Tensor<B, 2> = (self.dt_proj.forward(x_t.clone()).exp() + 1.0).log();
+
+            let a_expanded: Tensor<B, 3> = self.a_parameter.val().unsqueeze::<3>().repeat(&[batch_size, 1, 1]); 
+            let dt_expanded: Tensor<B, 3> = dt.unsqueeze::<3>().repeat(&[1, 1, d_state]); 
+            let a_bar: Tensor<B, 3> = (a_expanded * dt_expanded).exp();
+
+            let x_t_expanded: Tensor<B, 3> = x_t.unsqueeze::<3>().repeat(&[1, 1, d_state]);
+            h = h.clone() * a_bar + x_t_expanded;
+
+            let y_t: Tensor<B, 2> = h.clone().mean_dim(2).squeeze(2); // [batch, d_model]
+            let projected = self.out_proj.forward(y_t);
+            y_seq.push(projected.unsqueeze_dim(1));
+        }
+
+        Tensor::cat(y_seq, 1)
+    }
+}
+
+impl<B: Backend> ForgedBackbone<B> for MambaBackbone<B> {
+    fn forward_backbone(&self, input: Tensor<B, 2, Int>) -> Tensor<B, 3> {
+        self.forward(input)
+    }
+    fn d_model(&self) -> usize {
+        self.d_model
+    }
+}
+
+// ==========================================
+// 3. ISA Backbone (Attention-Free / Gated Recurrent)
+// ==========================================
+#[derive(Config)]
+pub struct IsaBackboneConfig {
+    pub n_layers: usize,
+    pub d_model: usize,
+    pub vocab_size: usize,
+}
+
+#[derive(Module, Debug)]
+pub struct IsaBackbone<B: Backend> {
+    embedding: Embedding<B>,
+    gate: Linear<B>,
+    value: Linear<B>,
+    output: Linear<B>,
+    d_model: usize,
+}
+
+impl<B: Backend> IsaBackbone<B> {
+    pub fn new(config: &IsaBackboneConfig, device: &B::Device) -> Self {
+        let embedding = EmbeddingConfig::new(config.vocab_size, config.d_model).init(device);
+        let gate = LinearConfig::new(config.d_model, config.d_model).init(device);
+        let value = LinearConfig::new(config.d_model, config.d_model).init(device);
+        let output = LinearConfig::new(config.d_model, config.d_model).init(device);
+        
+        Self {
+            embedding,
+            gate,
+            value,
+            output,
+            d_model: config.d_model,
+        }
+    }
+
+    pub fn forward(&self, input: Tensor<B, 2, Int>) -> Tensor<B, 3> {
+        let [batch_size, seq_len] = input.dims();
+        let device = input.device();
+
+        let x = self.embedding.forward(input); // [batch, seq_len, d_model]
+
+        let mut h = Tensor::<B, 2>::zeros([batch_size, self.d_model], &device);
+        let mut y_seq = Vec::new();
+
+        for t in 0..seq_len {
+            let x_t: Tensor<B, 2> = x.clone().slice([0..batch_size, t..t+1, 0..self.d_model]).squeeze(1);
+
+            let gate_val = self.gate.forward(x_t.clone());
+            let exp_gate = gate_val.exp();
+            let g_t = exp_gate.clone() / (exp_gate + 1.0);
+            let v_t = self.value.forward(x_t);
+
+            // h_t = g_t * v_t + (1 - g_t) * h_prev
+            let one_minus_g = g_t.clone().mul_scalar(-1.0).add_scalar(1.0);
+            h = g_t * v_t + one_minus_g * h.clone();
+
+            let y_t = self.output.forward(h.clone());
+            y_seq.push(y_t.unsqueeze_dim(1));
+        }
+
+        Tensor::cat(y_seq, 1)
+    }
+}
+
+impl<B: Backend> ForgedBackbone<B> for IsaBackbone<B> {
+    fn forward_backbone(&self, input: Tensor<B, 2, Int>) -> Tensor<B, 3> {
+        self.forward(input)
+    }
+    fn d_model(&self) -> usize {
+        self.d_model
+    }
+}
+
+// ==========================================
+// Cabezales Modulares (Heads)
+// ==========================================
+
+#[derive(Module, Debug)]
+pub struct MaskedLMHead<B: Backend> {
+    head: Linear<B>,
+}
+
+impl<B: Backend> MaskedLMHead<B> {
+    pub fn new(d_model: usize, vocab_size: usize, device: &B::Device) -> Self {
+        let head = LinearConfig::new(d_model, vocab_size).init(device);
+        Self { head }
+    }
+    pub fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+        self.head.forward(x)
+    }
+}
+
+#[derive(Module, Debug)]
+pub struct ClassificationHead<B: Backend> {
+    head: Linear<B>,
+}
+
+impl<B: Backend> ClassificationHead<B> {
+    pub fn new(d_model: usize, num_classes: usize, device: &B::Device) -> Self {
+        let head = LinearConfig::new(d_model, num_classes).init(device);
+        Self { head }
+    }
+    pub fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 2> {
+        let [batch_size, _seq_len, d_model] = x.dims();
+        let cls_token = x.slice([0..batch_size, 0..1, 0..d_model]).squeeze(1);
+        self.head.forward(cls_token)
+    }
+}
+
+#[derive(Module, Debug)]
+pub struct TokenClassificationHead<B: Backend> {
+    head: Linear<B>,
+}
+
+impl<B: Backend> TokenClassificationHead<B> {
+    pub fn new(d_model: usize, num_labels: usize, device: &B::Device) -> Self {
+        let head = LinearConfig::new(d_model, num_labels).init(device);
+        Self { head }
+    }
+    pub fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+        self.head.forward(x)
+    }
+}
+
+// ==========================================
+// Modelos Completos (Wrappers Compatibles)
+// ==========================================
+
+#[derive(Config)]
+pub struct BertConfig {
+    pub n_layers: usize,
+    pub n_heads: usize,
+    pub d_model: usize,
+    pub d_ff: usize,
+    pub vocab_size: usize,
+    pub max_seq_len: usize,
+    pub num_classes: usize,
+    pub num_labels: usize,
+    #[config(default = 0.1)]
+    pub dropout: f64,
+}
+
+#[derive(Module, Debug)]
+pub struct BertModel<B: Backend> {
+    backbone: BertBackbone<B>,
+    masked_lm_head: MaskedLMHead<B>,
+    classification_head: ClassificationHead<B>,
+    token_classification_head: TokenClassificationHead<B>,
+}
+
+impl<B: Backend> BertModel<B> {
+    pub fn new(config: &BertConfig, device: &B::Device) -> Self {
+        let backbone_config = BertBackboneConfig {
+            n_layers: config.n_layers,
+            n_heads: config.n_heads,
+            d_model: config.d_model,
+            d_ff: config.d_ff,
+            vocab_size: config.vocab_size,
+            max_seq_len: config.max_seq_len,
+            dropout: config.dropout,
+        };
+        let backbone = BertBackbone::new(&backbone_config, device);
+        let masked_lm_head = MaskedLMHead::new(config.d_model, config.vocab_size, device);
+        let classification_head = ClassificationHead::new(config.d_model, config.num_classes, device);
+        let token_classification_head = TokenClassificationHead::new(config.d_model, config.num_labels, device);
+
+        Self {
+            backbone,
+            masked_lm_head,
+            classification_head,
+            token_classification_head,
+        }
+    }
+
+    pub fn forward_encoder(&self, input: Tensor<B, 2, Int>) -> Tensor<B, 3> {
+        self.backbone.forward(input)
+    }
 
     pub fn forward_mlm(&self, input: Tensor<B, 2, Int>) -> Tensor<B, 3> {
         let encoded = self.forward_encoder(input);
@@ -76,12 +338,7 @@ impl<B: Backend> BertModel<B> {
 
     pub fn forward_classification(&self, input: Tensor<B, 2, Int>) -> Tensor<B, 2> {
         let encoded = self.forward_encoder(input);
-        let [batch_size, _seq_len, d_model] = encoded.dims();
-        
-        let cls_token = encoded.slice([0..batch_size, 0..1, 0..d_model]);
-        let cls_token = cls_token.squeeze(1);
-        
-        self.classification_head.forward(cls_token)
+        self.classification_head.forward(encoded)
     }
 
     pub fn forward_token_classification(&self, input: Tensor<B, 2, Int>) -> Tensor<B, 3> {
@@ -90,90 +347,77 @@ impl<B: Backend> BertModel<B> {
     }
 }
 
-// =====================================================================
-// Mamba SSM (State Space Model) Architecture - 100% Positional-free
-// =====================================================================
-
 #[derive(Config)]
 pub struct MambaConfig {
     pub n_layers: usize,
     pub d_model: usize,
-    pub d_state: usize, // N (Hidden SSM dimension)
+    pub d_state: usize,
     pub vocab_size: usize,
     pub num_classes: usize,
 }
 
 #[derive(Module, Debug)]
 pub struct MambaModel<B: Backend> {
-    embedding: Embedding<B>,
-    out_proj: Linear<B>,
-    dt_proj: Linear<B>,
-    a_parameter: Param<Tensor<B, 2>>, // Shape: [d_model, d_state]
-    classification_head: Linear<B>,
+    backbone: MambaBackbone<B>,
+    classification_head: ClassificationHead<B>,
 }
 
 impl<B: Backend> MambaModel<B> {
     pub fn new(config: &MambaConfig, device: &B::Device) -> Self {
-        let embedding = EmbeddingConfig::new(config.vocab_size, config.d_model)
-            .init(device);
-        let out_proj = LinearConfig::new(config.d_model, config.d_model)
-            .init(device);
-        let dt_proj = LinearConfig::new(config.d_model, config.d_model)
-            .init(device);
-        
-        // Inicializar parámetro A estructurado con valores negativos
-        let a_tensor = Tensor::<B, 2>::zeros([config.d_model, config.d_state], device) - 1.0;
-        let a_parameter = Param::from_tensor(a_tensor);
-        
-        let classification_head = LinearConfig::new(config.d_model, config.num_classes)
-            .init(device);
-
+        let backbone_config = MambaBackboneConfig {
+            n_layers: config.n_layers,
+            d_model: config.d_model,
+            d_state: config.d_state,
+            vocab_size: config.vocab_size,
+        };
+        let backbone = MambaBackbone::new(&backbone_config, device);
+        let classification_head = ClassificationHead::new(config.d_model, config.num_classes, device);
         Self {
-            embedding,
-            out_proj,
-            dt_proj,
-            a_parameter,
+            backbone,
             classification_head,
         }
     }
 
     pub fn forward(&self, input: Tensor<B, 2, Int>) -> Tensor<B, 2> {
-        let [batch_size, seq_len] = input.dims();
-        let device = input.device();
+        let encoded = self.backbone.forward(input);
+        self.classification_head.forward(encoded)
+    }
+}
 
-        // 1. Embedding sin inyección de posición (Positional-Free)
-        let x = self.embedding.forward(input); // [batch, seq_len, d_model]
+// ==========================================
+// 4. ISA Model (Gated Recurrent Wrapper)
+// ==========================================
+#[derive(Config)]
+pub struct IsaConfig {
+    pub n_layers: usize,
+    pub d_model: usize,
+    pub vocab_size: usize,
+    pub num_classes: usize,
+}
 
-        // 2. Recurrent SSM scan over sequence length
-        let d_model = self.a_parameter.dims()[0];
-        let d_state = self.a_parameter.dims()[1];
-        let mut h = Tensor::<B, 3>::zeros([batch_size, d_model, d_state], &device); // [batch, d_model, d_state]
-        let mut y_seq = Vec::new();
+#[derive(Module, Debug)]
+pub struct IsaModel<B: Backend> {
+    backbone: IsaBackbone<B>,
+    classification_head: ClassificationHead<B>,
+}
 
-        for t in 0..seq_len {
-            // Extraer token en paso temporal t: [batch, d_model]
-            let x_t: Tensor<B, 2> = x.clone().slice([0..batch_size, t..t+1, 0..d_model]).squeeze(1);
-
-            // dt_t = Softplus(dt_proj(x_t)) -> log(exp(x) + 1)
-            let dt: Tensor<B, 2> = (self.dt_proj.forward(x_t.clone()).exp() + 1.0).log(); // [batch, d_model]
-
-            // A_bar = exp(dt * A) -> [batch, d_model, d_state]
-            let a_expanded: Tensor<B, 3> = self.a_parameter.val().unsqueeze::<3>().repeat(&[batch_size, 1, 1]); 
-            let dt_expanded: Tensor<B, 3> = dt.unsqueeze::<3>().repeat(&[1, 1, d_state]); 
-            let a_bar: Tensor<B, 3> = (a_expanded * dt_expanded).exp();
-
-            // h_t = A_bar * h_{t-1} + dt_expanded * x_t_expanded
-            let x_t_expanded: Tensor<B, 3> = x_t.unsqueeze::<3>().repeat(&[1, 1, d_state]);
-            h = h.clone() * a_bar + x_t_expanded;
-
-            // Output y_t = Mean(h_t) along hidden state dim N
-            let y_t: Tensor<B, 2> = h.clone().mean_dim(2).squeeze(2); // [batch, d_model]
-            y_seq.push(y_t);
+impl<B: Backend> IsaModel<B> {
+    pub fn new(config: &IsaConfig, device: &B::Device) -> Self {
+        let backbone_config = IsaBackboneConfig {
+            n_layers: config.n_layers,
+            d_model: config.d_model,
+            vocab_size: config.vocab_size,
+        };
+        let backbone = IsaBackbone::new(&backbone_config, device);
+        let classification_head = ClassificationHead::new(config.d_model, config.num_classes, device);
+        Self {
+            backbone,
+            classification_head,
         }
+    }
 
-        // 3. Proyección de salida del último paso y clasificación
-        let last_y = y_seq.last().unwrap().clone();
-        let projected = self.out_proj.forward(last_y);
-        self.classification_head.forward(projected)
+    pub fn forward(&self, input: Tensor<B, 2, Int>) -> Tensor<B, 2> {
+        let encoded = self.backbone.forward(input);
+        self.classification_head.forward(encoded)
     }
 }
