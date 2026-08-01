@@ -2,6 +2,8 @@ mod model;
 mod mlflow;
 mod lego;
 mod s3;
+mod burn_adapter;
+mod burn_unified;
 
 use anyhow::{Result, anyhow};
 use rdkafka::consumer::{Consumer as KafkaConsumer, StreamConsumer};
@@ -22,6 +24,18 @@ async fn main() -> Result<()> {
     
     let device = WgpuDevice::default();
     let mlflow = MlflowClient::new("http://localhost:5000");
+
+    println!("🔩 Registering burn backbones via unified ForgedBackbone interface...");
+    for handle in crate::burn_adapter::all_backbones() {
+        println!("  - {} ({:?}, dim={})", handle.name, handle.family, handle.dim);
+    }
+    println!("🔬 Burn-unified descriptors (P2 — BurnForgedBackbone trait):");
+    for desc in crate::burn_unified::list_unified_backbones() {
+        println!(
+            "  - {} [{:?}] dim={} backend={} version={}",
+            desc.name, desc.family, desc.dim, desc.backend, desc.version
+        );
+    }
 
     // 1. Connect to SurrealDB
     let db = Surreal::new::<surrealdb::engine::remote::http::Http>("localhost:8000").await?;
@@ -113,6 +127,7 @@ async fn execute_training(
     // 1. Parse JSON payload
     let req: serde_json::Value = serde_json::from_str(&payload)?;
     let id = req["id"].as_str().ok_or_else(|| anyhow!("Missing field 'id'"))?;
+    let _ = id;
     let client_id = req["client_id"].as_str().unwrap_or("client_default");
     let project_id = req["project_id"].as_str().unwrap_or("project_default");
     let domain = req["domain"].as_str().unwrap_or("general");

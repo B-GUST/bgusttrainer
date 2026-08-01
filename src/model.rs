@@ -2,13 +2,23 @@ use burn::prelude::*;
 use burn::nn::transformer::{TransformerEncoder, TransformerEncoderConfig, TransformerEncoderInput};
 use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig};
 use burn::module::Param;
+use bgust_common::forged_backbone::BackboneFamily;
 
 // ==========================================
-// Trait Común de la Forja (Backbones)
+// Trait Común de la Forja (Backbones) — burn-side
 // ==========================================
-pub trait ForgedBackbone<B: Backend> {
+// Note: bgust-common provides the canonical ForgedBackbone trait (high-level,
+// text → Vec<f32>). This burn-side trait provides the low-level forward pass
+// interface and is generic over the burn Backend. It implements the burn half
+// of the unified architecture: bgust-common::ForgedBackbone (API surface) +
+// BurnForgedBackboneOps<B> (training/inference) are bridged through
+// BurnToForgedBridge in bgust-common.
+#[allow(dead_code)]
+pub trait BurnForgedBackboneOps<B: Backend> {
     fn forward_backbone(&self, input: Tensor<B, 2, Int>) -> Tensor<B, 3>;
     fn d_model(&self) -> usize;
+    fn family() -> BackboneFamily;
+    fn display_name() -> &'static str;
 }
 
 // ==========================================
@@ -63,14 +73,24 @@ impl<B: Backend> BertBackbone<B> {
         let x = x + pos;
         self.encoder.forward(TransformerEncoderInput::new(x))
     }
+
+    pub fn d_model(&self) -> usize {
+        self.d_model
+    }
 }
 
-impl<B: Backend> ForgedBackbone<B> for BertBackbone<B> {
+impl<B: Backend> BurnForgedBackboneOps<B> for BertBackbone<B> {
     fn forward_backbone(&self, input: Tensor<B, 2, Int>) -> Tensor<B, 3> {
         self.forward(input)
     }
     fn d_model(&self) -> usize {
         self.d_model
+    }
+    fn family() -> BackboneFamily {
+        BackboneFamily::Transformer
+    }
+    fn display_name() -> &'static str {
+        "BertBackbone"
     }
 }
 
@@ -142,14 +162,24 @@ impl<B: Backend> MambaBackbone<B> {
 
         Tensor::cat(y_seq, 1)
     }
+
+    pub fn d_model(&self) -> usize {
+        self.d_model
+    }
 }
 
-impl<B: Backend> ForgedBackbone<B> for MambaBackbone<B> {
+impl<B: Backend> BurnForgedBackboneOps<B> for MambaBackbone<B> {
     fn forward_backbone(&self, input: Tensor<B, 2, Int>) -> Tensor<B, 3> {
         self.forward(input)
     }
     fn d_model(&self) -> usize {
         self.d_model
+    }
+    fn family() -> BackboneFamily {
+        BackboneFamily::SSM
+    }
+    fn display_name() -> &'static str {
+        "MambaBackbone"
     }
 }
 
@@ -215,14 +245,24 @@ impl<B: Backend> IsaBackbone<B> {
 
         Tensor::cat(y_seq, 1)
     }
+
+    pub fn d_model(&self) -> usize {
+        self.d_model
+    }
 }
 
-impl<B: Backend> ForgedBackbone<B> for IsaBackbone<B> {
+impl<B: Backend> BurnForgedBackboneOps<B> for IsaBackbone<B> {
     fn forward_backbone(&self, input: Tensor<B, 2, Int>) -> Tensor<B, 3> {
         self.forward(input)
     }
     fn d_model(&self) -> usize {
         self.d_model
+    }
+    fn family() -> BackboneFamily {
+        BackboneFamily::SSM
+    }
+    fn display_name() -> &'static str {
+        "IsaBackbone"
     }
 }
 
