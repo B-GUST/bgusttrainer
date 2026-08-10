@@ -4,13 +4,15 @@ mod lego;
 mod s3;
 mod burn_adapter;
 mod burn_unified;
+mod qlora_manual_autograd;
+mod paged_optimizer;
 
 use anyhow::{Result, anyhow};
 use rdkafka::consumer::{Consumer as KafkaConsumer, StreamConsumer};
 use rdkafka::config::ClientConfig;
 use rdkafka::message::Message;
 use crate::mlflow::MlflowClient;
-use crate::lego::{LegoBlock, BertBlock, MambaBlock, IsaBlock, MonteCarloBlock, LinearRegressionBlock, LogisticRegressionBlock, SentimentAnalysisBlock, CosineSimilarityBlock, DqnBlock};
+use crate::lego::{LegoBlock, BertBlock, MambaBlock, IsaBlock, DqnBlock};
 use burn::backend::wgpu::WgpuDevice;
 use polars::prelude::*;
 use std::fs::File;
@@ -111,8 +113,8 @@ async fn fetch_project_blocks(db: &Surreal<Client>, project_id: &str) -> Result<
             "config": { "epochs": 3, "domain": "general" }
         }),
         serde_json::json!({
-            "block_type": "LinearRegression",
-            "config": {}
+            "block_type": "Mamba",
+            "config": { "epochs": 3 }
         })
     ];
     Ok(defaults)
@@ -168,11 +170,6 @@ async fn execute_training(
             "BERT" => LegoBlock::BERT(BertBlock),
             "Mamba" => LegoBlock::Mamba(MambaBlock),
             "ISA" => LegoBlock::ISA(IsaBlock),
-            "MonteCarlo" => LegoBlock::MonteCarlo(MonteCarloBlock),
-            "LinearRegression" => LegoBlock::LinearRegression(LinearRegressionBlock),
-            "LogisticRegression" => LegoBlock::LogisticRegression(LogisticRegressionBlock),
-            "SentimentAnalysis" => LegoBlock::SentimentAnalysis(SentimentAnalysisBlock),
-            "CosineSimilarity" => LegoBlock::CosineSimilarity(CosineSimilarityBlock),
             "DQN" => LegoBlock::Dqn(DqnBlock),
             _ => {
                 println!("⚠️ [TRAINER] Block type '{}' is not registered. Skipping.", block_type);
