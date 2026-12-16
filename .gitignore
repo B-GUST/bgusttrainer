@@ -19,6 +19,8 @@ credentials
 # AI & Context memories
 .GCC/
 **/.GCC/
+.aiyoucli/
+**/.aiyoucli/
 gcc/
 **/gcc/
 .antigravitycli/
