@@ -1,6 +1,10 @@
 use serde::Serialize;
 use anyhow::Result;
 use reqwest::Client;
+use std::time::Duration;
+
+/// Hard timeout for every MLflow HTTP call.
+const MLFLOW_REQUEST_TIMEOUT_SECS: u64 = 15;
 
 pub struct MlflowClient {
     client: Client,
@@ -14,11 +18,14 @@ struct CreateRun {
 }
 
 impl MlflowClient {
-    pub fn new(url: &str) -> Self {
-        Self {
-            client: Client::new(),
+    pub fn new(url: &str) -> Result<Self> {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(MLFLOW_REQUEST_TIMEOUT_SECS))
+            .build()?;
+        Ok(Self {
+            client,
             base_url: url.to_string(),
-        }
+        })
     }
 
     pub async fn create_run(&self, experiment_id: &str) -> Result<String> {

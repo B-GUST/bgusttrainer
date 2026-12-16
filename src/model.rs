@@ -105,41 +105,36 @@ pub struct MambaBackboneConfig {
     pub vocab_size: usize,
 }
 
+/// Single Mamba (SSM) layer: discretized state-space recurrence over the
+/// sequence, followed by an output projection.
 #[derive(Module, Debug)]
-pub struct MambaBackbone<B: Backend> {
-    embedding: Embedding<B>,
+pub struct MambaLayer<B: Backend> {
     out_proj: Linear<B>,
     dt_proj: Linear<B>,
     a_parameter: Param<Tensor<B, 2>>, // Shape: [d_model, d_state]
-    d_model: usize,
+    d_state: usize,
 }
 
-impl<B: Backend> MambaBackbone<B> {
-    pub fn new(config: &MambaBackboneConfig, device: &B::Device) -> Self {
-        let embedding = EmbeddingConfig::new(config.vocab_size, config.d_model).init(device);
-        let out_proj = LinearConfig::new(config.d_model, config.d_model).init(device);
-        let dt_proj = LinearConfig::new(config.d_model, config.d_model).init(device);
-        
-        let a_tensor = Tensor::<B, 2>::zeros([config.d_model, config.d_state], device) - 1.0;
+impl<B: Backend> MambaLayer<B> {
+    fn new(d_model: usize, d_state: usize, device: &B::Device) -> Self {
+        let out_proj = LinearConfig::new(d_model, d_model).init(device);
+        let dt_proj = LinearConfig::new(d_model, d_model).init(device);
+
+        let a_tensor = Tensor::<B, 2>::zeros([d_model, d_state], device) - 1.0;
         let a_parameter = Param::from_tensor(a_tensor);
-        
+
         Self {
-            embedding,
             out_proj,
             dt_proj,
             a_parameter,
-            d_model: config.d_model,
+            d_state,
         }
     }
 
-    pub fn forward(&self, input: Tensor<B, 2, Int>) -> Tensor<B, 3> {
-        let [batch_size, seq_len] = input.dims();
-        let device = input.device();
-
-        let x = self.embedding.forward(input); // [batch, seq_len, d_model]
-
-        let d_model = self.a_parameter.dims()[0];
-        let d_state = self.a_parameter.dims()[1];
+    fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+        let [batch_size, seq_len, d_model] = x.dims();
+        let device = x.device();
+        let d_state = self.d_state;
         let mut h = Tensor::<B, 3>::zeros([batch_size, d_model, d_state], &device);
         let mut y_seq = Vec::new();
 
@@ -148,8 +143,8 @@ impl<B: Backend> MambaBackbone<B> {
 
             let dt: Tensor<B, 2> = (self.dt_proj.forward(x_t.clone()).exp() + 1.0).log();
 
-            let a_expanded: Tensor<B, 3> = self.a_parameter.val().unsqueeze::<3>().repeat(&[batch_size, 1, 1]); 
-            let dt_expanded: Tensor<B, 3> = dt.unsqueeze::<3>().repeat(&[1, 1, d_state]); 
+            let a_expanded: Tensor<B, 3> = self.a_parameter.val().unsqueeze::<3>().repeat(&[batch_size, 1, 1]);
+            let dt_expanded: Tensor<B, 3> = dt.unsqueeze::<3>().repeat(&[1, 1, d_state]);
             let a_bar: Tensor<B, 3> = (a_expanded * dt_expanded).exp();
 
             let x_t_expanded: Tensor<B, 3> = x_t.unsqueeze::<3>().repeat(&[1, 1, d_state]);
@@ -162,9 +157,44 @@ impl<B: Backend> MambaBackbone<B> {
 
         Tensor::cat(y_seq, 1)
     }
+}
+
+#[derive(Module, Debug)]
+pub struct MambaBackbone<B: Backend> {
+    embedding: Embedding<B>,
+    layers: Vec<MambaLayer<B>>,
+    d_model: usize,
+}
+
+impl<B: Backend> MambaBackbone<B> {
+    pub fn new(config: &MambaBackboneConfig, device: &B::Device) -> Self {
+        let n_layers = config.n_layers.max(1);
+        let embedding = EmbeddingConfig::new(config.vocab_size, config.d_model).init(device);
+        let layers = (0..n_layers)
+            .map(|_| MambaLayer::new(config.d_model, config.d_state, device))
+            .collect();
+
+        Self {
+            embedding,
+            layers,
+            d_model: config.d_model,
+        }
+    }
+
+    pub fn forward(&self, input: Tensor<B, 2, Int>) -> Tensor<B, 3> {
+        let mut x = self.embedding.forward(input); // [batch, seq_len, d_model]
+        for layer in &self.layers {
+            x = layer.forward(x);
+        }
+        x
+    }
 
     pub fn d_model(&self) -> usize {
         self.d_model
+    }
+
+    pub fn n_layers(&self) -> usize {
+        self.layers.len()
     }
 }
 
@@ -193,43 +223,37 @@ pub struct IsaBackboneConfig {
     pub vocab_size: usize,
 }
 
+/// Single ISA (gated recurrent) layer.
 #[derive(Module, Debug)]
-pub struct IsaBackbone<B: Backend> {
-    embedding: Embedding<B>,
+pub struct IsaLayer<B: Backend> {
     gate: Linear<B>,
     value: Linear<B>,
     output: Linear<B>,
     d_model: usize,
 }
 
-impl<B: Backend> IsaBackbone<B> {
-    pub fn new(config: &IsaBackboneConfig, device: &B::Device) -> Self {
-        let embedding = EmbeddingConfig::new(config.vocab_size, config.d_model).init(device);
-        let gate = LinearConfig::new(config.d_model, config.d_model).init(device);
-        let value = LinearConfig::new(config.d_model, config.d_model).init(device);
-        let output = LinearConfig::new(config.d_model, config.d_model).init(device);
-        
+impl<B: Backend> IsaLayer<B> {
+    fn new(d_model: usize, device: &B::Device) -> Self {
+        let gate = LinearConfig::new(d_model, d_model).init(device);
+        let value = LinearConfig::new(d_model, d_model).init(device);
+        let output = LinearConfig::new(d_model, d_model).init(device);
+
         Self {
-            embedding,
             gate,
             value,
             output,
-            d_model: config.d_model,
+            d_model,
         }
     }
 
-    pub fn forward(&self, input: Tensor<B, 2, Int>) -> Tensor<B, 3> {
-        let [batch_size, seq_len] = input.dims();
-        let device = input.device();
-
-        let x = self.embedding.forward(input); // [batch, seq_len, d_model]
-
+    fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+        let [batch_size, seq_len, d_model] = x.dims();
+        let device = x.device();
         let mut h = Tensor::<B, 2>::zeros([batch_size, self.d_model], &device);
         let mut y_seq = Vec::new();
 
         for t in 0..seq_len {
-            let x_t: Tensor<B, 2> = x.clone().slice([0..batch_size, t..t+1, 0..self.d_model]).squeeze(1);
-
+            let x_t: Tensor<B, 2> = x.clone().slice([0..batch_size, t..t+1, 0..d_model]).squeeze(1);
             let gate_val = self.gate.forward(x_t.clone());
             let exp_gate = gate_val.exp();
             let g_t = exp_gate.clone() / (exp_gate + 1.0);
@@ -245,9 +269,44 @@ impl<B: Backend> IsaBackbone<B> {
 
         Tensor::cat(y_seq, 1)
     }
+}
+
+#[derive(Module, Debug)]
+pub struct IsaBackbone<B: Backend> {
+    embedding: Embedding<B>,
+    layers: Vec<IsaLayer<B>>,
+    d_model: usize,
+}
+
+impl<B: Backend> IsaBackbone<B> {
+    pub fn new(config: &IsaBackboneConfig, device: &B::Device) -> Self {
+        let n_layers = config.n_layers.max(1);
+        let embedding = EmbeddingConfig::new(config.vocab_size, config.d_model).init(device);
+        let layers = (0..n_layers)
+            .map(|_| IsaLayer::new(config.d_model, device))
+            .collect();
+
+        Self {
+            embedding,
+            layers,
+            d_model: config.d_model,
+        }
+    }
+
+    pub fn forward(&self, input: Tensor<B, 2, Int>) -> Tensor<B, 3> {
+        let mut x = self.embedding.forward(input); // [batch, seq_len, d_model]
+        for layer in &self.layers {
+            x = layer.forward(x);
+        }
+        x
+    }
 
     pub fn d_model(&self) -> usize {
         self.d_model
+    }
+
+    pub fn n_layers(&self) -> usize {
+        self.layers.len()
     }
 }
 
@@ -455,9 +514,67 @@ impl<B: Backend> IsaModel<B> {
             classification_head,
         }
     }
-
     pub fn forward(&self, input: Tensor<B, 2, Int>) -> Tensor<B, 2> {
         let encoded = self.backbone.forward(input);
         self.classification_head.forward(encoded)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn::backend::Wgpu;
+    use burn::backend::wgpu::WgpuDevice;
+
+    #[test]
+    fn mamba_backbone_respects_n_layers() {
+        let device = WgpuDevice::default();
+        let cfg = MambaBackboneConfig {
+            n_layers: 3,
+            d_model: 8,
+            d_state: 4,
+            vocab_size: 16,
+        };
+        let backbone = MambaBackbone::<Wgpu>::new(&cfg, &device);
+        assert_eq!(backbone.n_layers(), 3);
+        assert_eq!(backbone.d_model(), 8);
+    }
+
+    #[test]
+    fn mamba_backbone_has_at_least_one_layer() {
+        let device = WgpuDevice::default();
+        let cfg = MambaBackboneConfig {
+            n_layers: 0,
+            d_model: 8,
+            d_state: 4,
+            vocab_size: 16,
+        };
+        let backbone = MambaBackbone::<Wgpu>::new(&cfg, &device);
+        assert_eq!(backbone.n_layers(), 1);
+    }
+
+    #[test]
+    fn isa_backbone_respects_n_layers() {
+        let device = WgpuDevice::default();
+        let cfg = IsaBackboneConfig {
+            n_layers: 2,
+            d_model: 8,
+            vocab_size: 16,
+        };
+        let backbone = IsaBackbone::<Wgpu>::new(&cfg, &device);
+        assert_eq!(backbone.n_layers(), 2);
+        assert_eq!(backbone.d_model(), 8);
+    }
+
+    #[test]
+    fn isa_backbone_has_at_least_one_layer() {
+        let device = WgpuDevice::default();
+        let cfg = IsaBackboneConfig {
+            n_layers: 0,
+            d_model: 8,
+            vocab_size: 16,
+        };
+        let backbone = IsaBackbone::<Wgpu>::new(&cfg, &device);
+        assert_eq!(backbone.n_layers(), 1);
     }
 }
