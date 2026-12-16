@@ -1,22 +1,15 @@
-mod model;
-mod mlflow;
-mod lego;
-mod s3;
-mod security;
-mod burn_adapter;
-mod burn_unified;
-mod qlora_manual_autograd;
-mod paged_optimizer;
-
+// El bin consume la librería `bgustrainer` en lugar de recompilar su árbol de
+// módulos con `mod X;`. Duplicarlo compilaba todo dos veces y generaba warnings
+// de dead_code sobre ítems que sí son API pública de la lib.
 use anyhow::{Result, anyhow};
 use rdkafka::consumer::{CommitMode, Consumer as KafkaConsumer, StreamConsumer};
 use rdkafka::config::ClientConfig;
 use rdkafka::message::Message;
 use rdkafka::producer::FutureProducer;
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
-use crate::mlflow::MlflowClient;
-use crate::lego::{LegoBlock, BertBlock, MambaBlock, IsaBlock, DqnBlock, TrainingContext};
-use crate::security::{resolve_confined_path, validate_s3_endpoint};
+use bgustrainer::mlflow::MlflowClient;
+use bgustrainer::lego::{LegoBlock, BertBlock, MambaBlock, IsaBlock, DqnBlock, TrainingContext};
+use bgustrainer::security::{resolve_confined_path, validate_s3_endpoint};
 use burn::backend::wgpu::WgpuDevice;
 use polars::prelude::*;
 use std::fs::File;
@@ -61,11 +54,11 @@ async fn main() -> Result<()> {
     let mlflow = MlflowClient::new(&mlflow_endpoint)?;
 
     println!("🔩 Registering burn backbones via unified ForgedBackbone interface...");
-    for handle in crate::burn_adapter::all_backbones() {
+    for handle in bgustrainer::burn_adapter::all_backbones() {
         println!("  - {} ({:?}, dim={})", handle.name, handle.family, handle.dim);
     }
     println!("🔬 Burn-unified descriptors (P2 — BurnForgedBackbone trait):");
-    for desc in crate::burn_unified::list_unified_backbones() {
+    for desc in bgustrainer::burn_unified::list_unified_backbones() {
         println!(
             "  - {} [{:?}] dim={} backend={} version={}",
             desc.name, desc.family, desc.dim, desc.backend, desc.version
@@ -287,7 +280,7 @@ async fn execute_training(
     // 6. Context for checkpoint persistence: MinIO upload under
     //    s3://{MINIO_MODELS_BUCKET}/{project_id}/{run_id}/ + registry event.
     let models_bucket =
-        bgust_common::config::env_or("MINIO_MODELS_BUCKET", crate::lego::DEFAULT_MODELS_BUCKET);
+        bgust_common::config::env_or("MINIO_MODELS_BUCKET", bgustrainer::lego::DEFAULT_MODELS_BUCKET);
     let ctx = TrainingContext {
         project_id: project_id.to_string(),
         run_id: run_id.clone(),
