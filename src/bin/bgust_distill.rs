@@ -47,9 +47,25 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     demo: bool,
 
-    /// Optional prompt text to tokenize (requires `tokenizer.json` inside `--hf-dir`).
-    #[arg(long, default_value = "State space models run in constant O(1) memory on consumer GPUs.")]
-    calibration_text: String,
+    /// Optional calibration text file (`.txt`, one or more paragraphs) to tokenize into batches.
+    #[arg(long)]
+    calibration_file: Option<PathBuf>,
+
+    /// Optional custom single calibration prompt (overrides built-in multi-domain corpus if set).
+    #[arg(long)]
+    calibration_text: Option<String>,
+
+    /// Token sequence length per calibration window.
+    #[arg(long, default_value_t = 32)]
+    seq_len: usize,
+
+    /// Maximum number of calibration sequences to pack from the corpus.
+    #[arg(long, default_value_t = 16)]
+    max_seqs: usize,
+
+    /// GPU mini-batch size per gradient step (bounds VRAM independent of `--max-seqs`).
+    #[arg(long, default_value_t = 4)]
+    mini_batch_size: usize,
 
     /// Mamba SSM state dimension (`d_state`).
     #[arg(long, default_value_t = 16)]
@@ -63,28 +79,127 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = QuantArg::Q4_0)]
     quant: QuantArg,
 
-    /// Stage 1 hidden-state MSE alignment steps.
-    #[arg(long, default_value_t = 6)]
+    /// Stage 1 hidden-state alignment steps per layer (scale-invariant MSE + Cosine).
+    #[arg(long, default_value_t = 24)]
     stage1_steps: usize,
 
-    /// Stage 2 end-to-end KL + CE distillation steps.
-    #[arg(long, default_value_t = 10)]
+    /// Stage 2 end-to-end Top-K Sparse KL + CE distillation steps.
+    #[arg(long, default_value_t = 16)]
     stage2_steps: usize,
 
-    /// Learning rate for AdamW (defaults to `3e-4` for HF models and `1.5e-2` for `--demo`).
+    /// Number of final student layers jointly refined in Stage 2 (plus `norm_f`).
+    #[arg(long, default_value_t = 4)]
+    stage2_layers: usize,
+
+    /// Top-K teacher vocabulary logits retained per token for Sparse Stage 2 KL.
+    #[arg(long, default_value_t = 64)]
+    topk: usize,
+
+    /// Weight of soft teacher KL vs hard CE in Stage 2 (`0.95` prevents overfitting small corpora).
+    #[arg(long, default_value_t = 0.95)]
+    alpha_kl: f32,
+
+    /// Learning rate for Stage 1 AdamW (defaults to `2e-3` for HF models and `1.5e-2` for `--demo`).
     #[arg(long)]
     lr: Option<f64>,
+
+    /// Optional learning rate for Stage 2 AdamW (defaults to `3e-4` for HF models).
+    #[arg(long)]
+    stage2_lr: Option<f64>,
+}
+
+/// Built-in diverse multi-domain calibration corpus (English technical/prose,
+/// Rust/Python code, math/logic, Spanish, and Q&A instruction patterns) so
+/// real HF distillation covers broad token distributions even without an external dataset.
+const DEFAULT_CALIBRATION_CORPUS: &[&str] = &[
+    "Rust is a systems programming language focused on memory safety, concurrency, and zero-cost abstractions without a garbage collector.",
+    "State space models like Mamba-2 process long sequences in linear O(N) time and constant O(1) memory on consumer GPUs.",
+    "Question: What is the capital of France? Answer: The capital of France is Paris, located on the Seine River.",
+    "fn fibonacci(n: u64) -> u64 { let (mut a, mut b) = (0, 1); for _ in 0..n { let next = a + b; a = b; b = next; } a }",
+    "def quicksort(arr):\n    if len(arr) <= 1:\n        return arr\n    pivot = arr[len(arr) // 2]\n    return quicksort([x for x in arr if x < pivot]) + [x for x in arr if x == pivot] + quicksort([x for x in arr if x > pivot])",
+    "In linear algebra, matrix multiplication combines rows of the first matrix with columns of the second matrix to produce inner products.",
+    "La inteligencia artificial local permite ejecutar modelos de lenguaje en hardware doméstico con privacidad total y latencia predecible.",
+    "To solve 3x + 7 = 22, subtract 7 from both sides to obtain 3x = 15, then divide by 3 to find x = 5.",
+    "HTTP status code 200 means OK, 404 means Not Found, and 500 indicates an Internal Server Error on the backend service.",
+    "The solar system consists of the Sun and eight planets: Mercury, Venus, Earth, Mars, Jupiter, Saturn, Uranus, and Neptune.",
+    "User: Explain how quantization reduces model size.\nAssistant: Quantization maps 32-bit floating-point weights to compact 8-bit or 4-bit integers with per-block scale factors.",
+    "Memory-mapped files allow applications to read large binary containers directly from NVMe storage without duplicating pages in heap RAM.",
+    "Question: Why do reversible neural networks save memory during training? Answer: Because layer inputs can be recomputed from outputs during backpropagation.",
+    "SELECT id, name, created_at FROM users WHERE active = true ORDER BY created_at DESC LIMIT 10;",
+    "El compilador de Rust verifica las reglas de préstamo y propiedad en tiempo de compilación para prevenir carreras de datos y punteros colgantes.",
+    "A binary search tree maintains sorted keys so lookup, insertion, and deletion run in O(log n) average time.",
+];
+
+fn build_calibration_sequences(
+    tok_path: &std::path::Path,
+    calibration_file: Option<&std::path::Path>,
+    calibration_text: Option<&str>,
+    seq_len: usize,
+    max_seqs: usize,
+) -> Result<Vec<Vec<i32>>> {
+    let target_len = seq_len.max(4);
+    let max_n = max_seqs.max(1);
+
+    let combined_text: String = if let Some(path) = calibration_file {
+        std::fs::read_to_string(path)
+            .map_err(|e| anyhow!("failed to read calibration file {}: {e}", path.display()))?
+    } else if let Some(txt) = calibration_text {
+        txt.to_string()
+    } else {
+        // Join with single space (not "\n\n") so newline tokens do not dominate target CE/KL
+        DEFAULT_CALIBRATION_CORPUS.join(" ")
+    };
+
+    let all_ids: Vec<i32> = if tok_path.is_file() {
+        let tok = Tokenizer::from_file(tok_path)
+            .map_err(|e| anyhow!("failed to load tokenizer {}: {e}", tok_path.display()))?;
+        tok.encode(combined_text.as_str(), true)
+            .map_err(|e| anyhow!("tokenizer encode error: {e}"))?
+            .get_ids()
+            .iter()
+            .map(|&id| id as i32)
+            .collect()
+    } else {
+        combined_text.bytes().map(|b| b as i32).collect()
+    };
+
+    if all_ids.len() < 2 {
+        return Err(anyhow!("calibration corpus produced fewer than 2 tokens"));
+    }
+
+    if all_ids.len() < target_len {
+        return Ok(vec![all_ids]);
+    }
+
+    let mut seqs = Vec::with_capacity(max_n);
+    let stride = (target_len / 2).max(1);
+    let mut start = 0usize;
+    while start + target_len <= all_ids.len() && seqs.len() < max_n {
+        seqs.push(all_ids[start..start + target_len].to_vec());
+        start += stride;
+    }
+    if seqs.is_empty() {
+        seqs.push(all_ids[..target_len].to_vec());
+    }
+    Ok(seqs)
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let lr = cli.lr.unwrap_or(if cli.demo { 1.5e-2 } else { 3.0e-4 });
+    let lr = cli.lr.unwrap_or(if cli.demo { 1.5e-2 } else { 2.0e-3 });
+    let stage2_lr = cli
+        .stage2_lr
+        .or(if cli.demo { None } else { Some(3.0e-4) });
     let d_cfg = DistillConfig {
         temperature: 2.0,
         stage1_hidden_steps: cli.stage1_steps,
         stage2_kl_steps: cli.stage2_steps,
-        alpha_kl: 0.7,
+        alpha_kl: if cli.demo { 0.7 } else { cli.alpha_kl },
         lr,
+        mini_batch_size: cli.mini_batch_size,
+        stage2_layers: cli.stage2_layers,
+        top_k_vocab: cli.topk,
+        stage2_lr,
     };
     let target_quant: DType = cli.quant.into();
     let t0 = Instant::now();
@@ -99,6 +214,7 @@ fn main() -> Result<()> {
             d_ff: 64,
             vocab_size: 64,
             rms_norm_eps: 1e-5,
+            rope_theta: 10_000.0,
             tied_embeddings: true,
         };
         let teacher = LlamaTeacher::<Wgpu>::new(&t_cfg, &device)?;
@@ -149,23 +265,24 @@ fn main() -> Result<()> {
         .ok_or_else(|| anyhow!("specify either --hf-dir <DIR> or --demo"))?;
 
     let tok_path = hf_dir.join("tokenizer.json");
-    let seq: Vec<i32> = if tok_path.is_file() {
-        let tok = Tokenizer::from_file(&tok_path)
-            .map_err(|e| anyhow!("failed to load tokenizer {}: {e}", tok_path.display()))?;
-        tok.encode(cli.calibration_text.as_str(), true)
-            .map_err(|e| anyhow!("tokenizer encode error: {e}"))?
-            .get_ids()
-            .iter()
-            .map(|&id| id as i32)
-            .collect()
-    } else {
-        cli.calibration_text.bytes().map(|b| b as i32).collect()
-    };
+    let seqs = build_calibration_sequences(
+        &tok_path,
+        cli.calibration_file.as_deref(),
+        cli.calibration_text.as_deref(),
+        cli.seq_len,
+        cli.max_seqs,
+    )?;
+    let n_seqs = seqs.len();
+    let actual_seq_len = seqs[0].len();
+    eprintln!(
+        "[bgust-distill] calibration: {n_seqs} sequences x {actual_seq_len} tokens (mini_batch={}, stage1={}, stage2={}, stage2_layers={}, topk={})",
+        cli.mini_batch_size, cli.stage1_steps, cli.stage2_steps, cli.stage2_layers, cli.topk
+    );
 
     let report = migrate_hf_transformer_to_bssm(
         &hf_dir,
         &cli.out,
-        &[seq],
+        &seqs,
         cli.d_state,
         cli.reversible,
         target_quant,
@@ -178,6 +295,8 @@ fn main() -> Result<()> {
             "mode": "hf_layerwise_streaming",
             "elapsed_secs": t0.elapsed().as_secs_f64(),
             "lr": lr,
+            "calibration_sequences": n_seqs,
+            "calibration_seq_len": actual_seq_len,
             "peak_rss_mib": read_proc_status_mib("VmHWM:"),
             "anon_rss_mib": read_proc_status_mib("RssAnon:"),
             "hf_dir": hf_dir,

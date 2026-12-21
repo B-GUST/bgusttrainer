@@ -108,20 +108,39 @@ impl<B: Backend> MambaS6Layer<B> {
             .with_bias(false)
             .init(device);
 
-        // Initialize causal conv1d weights gently (small values, zero bias)
-        let conv1d_w = Tensor::<B, 2>::random(
-            [d_inner, d_conv],
-            burn::tensor::Distribution::Uniform(-0.1, 0.1),
-            device,
-        );
+        // Causal-identity conv1d initialization: pass current token cleanly at step 0
+        // (newest tap = d_conv - 1 near 1.0, older taps near 0.0) so early distillation
+        // preserves token signal instead of injecting random filter noise.
+        let mut conv_init = vec![0.0f32; d_inner * d_conv];
+        for ch in 0..d_inner {
+            conv_init[ch * d_conv + (d_conv - 1)] = 1.0;
+        }
+        let conv1d_w = Tensor::<B, 1>::from_floats(conv_init.as_slice(), device)
+            .reshape([d_inner, d_conv]);
         let conv1d_b = Tensor::<B, 1>::zeros([d_inner], device);
 
         let x_proj = LinearConfig::new(d_inner, dt_rank + 2 * d_state)
             .with_bias(false)
             .init(device);
-        let dt_proj = LinearConfig::new(dt_rank, d_inner)
+        let mut dt_proj = LinearConfig::new(dt_rank, d_inner)
             .with_bias(true)
             .init(device);
+
+        // Textbook Mamba log-uniform inverse-softplus dt_proj.bias init (dt in [0.001, 0.1]):
+        // prevents exp(dt * A) -> 0 collapse so SSM state retains long-range context from step 0.
+        let dt_min_ln = 0.001_f32.ln();
+        let dt_max_ln = 0.1_f32.ln();
+        let denom = (d_inner.saturating_sub(1)).max(1) as f32;
+        let dt_bias_vals: Vec<f32> = (0..d_inner)
+            .map(|i| {
+                let dt = (dt_min_ln + (i as f32 / denom) * (dt_max_ln - dt_min_ln)).exp();
+                dt + (-(-dt).exp_m1()).ln()
+            })
+            .collect();
+        dt_proj.bias = Some(Param::from_tensor(Tensor::<B, 1>::from_floats(
+            dt_bias_vals.as_slice(),
+            device,
+        )));
 
         // Standard S4D/Mamba initialization: A_log = ln(1..=d_state) so A = -(1..=d_state)
         let mut alog_vals = Vec::with_capacity(d_inner * d_state);
@@ -136,6 +155,10 @@ impl<B: Backend> MambaS6Layer<B> {
 
         let out_proj = LinearConfig::new(d_inner, d_model)
             .with_bias(false)
+            .with_initializer(burn::nn::Initializer::Normal {
+                mean: 0.0,
+                std: 0.02 / ((2 * cfg.n_layers) as f64).sqrt(),
+            })
             .init(device);
 
         Self {

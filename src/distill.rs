@@ -14,12 +14,12 @@
 //! 5. Export directly from Burn → `.bssm` (and optionally quantize to `Q4_0`/`Q8_0`)
 //!    for zero-copy C11 SIMD inference in `bgustssm` / `bgustinfer`.
 
-use crate::mamba_ssm::{MambaS6Layer, MambaS6Lm, RmsNorm, SsmLmConfig};
+use crate::mamba_ssm::{ExtractedTensorF32, MambaS6Layer, MambaS6Lm, RmsNorm, SsmLmConfig};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use bgustssm::convert::{bf16_bits_to_f32, f16_bits_to_f32};
 use bgustssm::{
     encode_f32_tensor_for_bssm, quantize_q4_0, quantize_q8_0, should_quantize_tensor,
-    BssmStreamWriter, DType, ModelArch, ModelConfig, FLAG_REVERSIBLE_COUPLING,
+    BssmStreamWriter, DType, ModelArch, ModelConfig, FLAG_HAS_MLP, FLAG_REVERSIBLE_COUPLING,
     FLAG_TIED_EMBEDDINGS,
 };
 use burn::backend::wgpu::WgpuDevice;
@@ -55,6 +55,7 @@ pub struct LlamaTeacherConfig {
     pub d_ff: usize,
     pub vocab_size: usize,
     pub rms_norm_eps: f32,
+    pub rope_theta: f32,
     pub tied_embeddings: bool,
 }
 
@@ -70,6 +71,10 @@ impl LlamaTeacherConfig {
         ensure!(
             self.d_model.is_multiple_of(self.n_heads),
             "d_model must be divisible by n_heads"
+        );
+        ensure!(
+            self.head_dim().is_multiple_of(2),
+            "head_dim must be even for RoPE"
         );
         ensure!(
             self.n_heads.is_multiple_of(self.n_kv_heads),
@@ -130,11 +135,17 @@ impl<B: Backend> LlamaTeacherLayer<B> {
         }
     }
 
-    pub fn forward(&self, x: Tensor<B, 3>, causal_mask: &Tensor<B, 4>) -> Tensor<B, 3> {
+    pub fn forward_attn_only(
+        &self,
+        x: Tensor<B, 3>,
+        causal_mask: &Tensor<B, 4>,
+        rope_cos: &Tensor<B, 4>,
+        rope_sin: &Tensor<B, 4>,
+    ) -> Tensor<B, 3> {
         let [batch, seq_len, d_model] = x.dims();
         let normed = self.input_layernorm.forward(x.clone());
 
-        let q = self
+        let q_raw = self
             .q_proj
             .forward(normed.clone())
             .reshape([batch, seq_len, self.n_heads, self.head_dim])
@@ -152,11 +163,15 @@ impl<B: Backend> LlamaTeacherLayer<B> {
             .reshape([batch, seq_len, self.n_kv_heads, self.head_dim])
             .swap_dims(1, 2); // [B, Hkv, T, Dh]
 
+        // Exact HuggingFace Llama / Qwen2 Rotary Position Embeddings (RoPE)
+        let q = apply_rope(q_raw, rope_cos, rope_sin);
+        let k_rot = apply_rope(k_raw, rope_cos, rope_sin);
+
         let (k, v) = if self.n_kv_heads < self.n_heads {
             let rep = self.n_heads / self.n_kv_heads;
-            (repeat_kv_heads(k_raw, rep), repeat_kv_heads(v_raw, rep))
+            (repeat_kv_heads(k_rot, rep), repeat_kv_heads(v_raw, rep))
         } else {
-            (k_raw, v_raw)
+            (k_rot, v_raw)
         };
 
         let scale = (self.head_dim as f32).sqrt().recip();
@@ -166,15 +181,79 @@ impl<B: Backend> LlamaTeacherLayer<B> {
             .matmul(v)
             .swap_dims(1, 2)
             .reshape([batch, seq_len, d_model]);
-        let h = x + self.o_proj.forward(ctx);
+        x + self.o_proj.forward(ctx)
+    }
 
-        // SwiGLU MLP
+    pub fn forward_mlp_only(&self, h: Tensor<B, 3>) -> Tensor<B, 3> {
         let h_norm = self.post_attention_layernorm.forward(h.clone());
         let mlp = self
             .down_proj
             .forward(silu(self.gate_proj.forward(h_norm.clone())) * self.up_proj.forward(h_norm));
         h + mlp
     }
+
+    pub fn forward(
+        &self,
+        x: Tensor<B, 3>,
+        causal_mask: &Tensor<B, 4>,
+        rope_cos: &Tensor<B, 4>,
+        rope_sin: &Tensor<B, 4>,
+    ) -> Tensor<B, 3> {
+        let h = self.forward_attn_only(x, causal_mask, rope_cos, rope_sin);
+        self.forward_mlp_only(h)
+    }
+}
+
+/// Precompute Llama/Qwen2 RoPE `(cos, sin)` tables of shape `[1, 1, seq_len, head_dim]`.
+fn build_rope_tables<B: Backend>(
+    seq_len: usize,
+    head_dim: usize,
+    rope_theta: f32,
+    device: &B::Device,
+) -> (Tensor<B, 4>, Tensor<B, 4>) {
+    let half = head_dim / 2;
+    let theta = rope_theta.max(1.0) as f64;
+    let inv_freq: Vec<f64> = (0..half)
+        .map(|i| 1.0 / theta.powf((2 * i) as f64 / (head_dim as f64)))
+        .collect();
+    let mut cos_vals = Vec::with_capacity(seq_len * head_dim);
+    let mut sin_vals = Vec::with_capacity(seq_len * head_dim);
+    for pos in 0..seq_len {
+        let p = pos as f64;
+        for &freq in &inv_freq {
+            cos_vals.push((p * freq).cos() as f32);
+        }
+        for &freq in &inv_freq {
+            cos_vals.push((p * freq).cos() as f32);
+        }
+        for &freq in &inv_freq {
+            sin_vals.push((p * freq).sin() as f32);
+        }
+        for &freq in &inv_freq {
+            sin_vals.push((p * freq).sin() as f32);
+        }
+    }
+    let cos = Tensor::<B, 1>::from_floats(cos_vals.as_slice(), device)
+        .reshape([1, 1, seq_len, head_dim]);
+    let sin = Tensor::<B, 1>::from_floats(sin_vals.as_slice(), device)
+        .reshape([1, 1, seq_len, head_dim]);
+    (cos, sin)
+}
+
+/// Apply rotate-half RoPE to `x` of shape `[batch, heads, seq_len, head_dim]`.
+fn apply_rope<B: Backend>(
+    x: Tensor<B, 4>,
+    cos: &Tensor<B, 4>,
+    sin: &Tensor<B, 4>,
+) -> Tensor<B, 4> {
+    let [batch, heads, seq_len, head_dim] = x.dims();
+    let half = head_dim / 2;
+    let x1 = x.clone().slice([0..batch, 0..heads, 0..seq_len, 0..half]);
+    let x2 = x
+        .clone()
+        .slice([0..batch, 0..heads, 0..seq_len, half..head_dim]);
+    let rot = Tensor::cat(vec![x2.neg(), x1], 3);
+    x * cos.clone() + rot * sin.clone()
 }
 
 fn repeat_kv_heads<B: Backend>(x: Tensor<B, 4>, repeats: usize) -> Tensor<B, 4> {
@@ -204,6 +283,7 @@ pub struct LlamaTeacher<B: Backend> {
     pub vocab_size: usize,
     pub n_heads: usize,
     pub n_kv_heads: usize,
+    pub rope_theta: f32,
     pub tied_embeddings: bool,
 }
 
@@ -233,6 +313,7 @@ impl<B: Backend> LlamaTeacher<B> {
             vocab_size: cfg.vocab_size,
             n_heads: cfg.n_heads,
             n_kv_heads: cfg.n_kv_heads,
+            rope_theta: cfg.rope_theta,
             tied_embeddings: cfg.tied_embeddings,
         })
     }
@@ -244,11 +325,13 @@ impl<B: Backend> LlamaTeacher<B> {
         let [_batch, seq_len] = input_ids.dims();
         let device = input_ids.device();
         let mask = build_causal_mask::<B>(seq_len, &device);
+        let head_dim = self.d_model / self.n_heads;
+        let (rope_cos, rope_sin) = build_rope_tables::<B>(seq_len, head_dim, self.rope_theta, &device);
 
         let mut h = self.embed_tokens.forward(input_ids);
         let mut hiddens = Vec::with_capacity(self.layers.len());
         for layer in &self.layers {
-            h = layer.forward(h, &mask);
+            h = layer.forward(h, &mask, &rope_cos, &rope_sin);
             hiddens.push(h.clone());
         }
 
@@ -414,6 +497,11 @@ fn parse_llama_hf_config(hf_dir: &Path) -> Result<LlamaTeacherConfig> {
             .and_then(|x| x.as_f64())
             .map(|x| x as f32)
             .unwrap_or(1e-5),
+        rope_theta: v
+            .get("rope_theta")
+            .and_then(|x| x.as_f64())
+            .map(|x| x as f32)
+            .unwrap_or(10_000.0),
         tied_embeddings: v
             .get("tie_word_embeddings")
             .and_then(|x| x.as_bool())
@@ -876,9 +964,11 @@ fn rmsnorm_cpu(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
 }
 
 /// Seed a single `MambaS6Layer<TrainBackend>` directly from raw HF teacher weights
-/// (applying the exact `[out, in] -> [in, out]` Burn Linear transpose).
+/// using GQA-aware head expansion (`v_proj` repeated across `n_heads / n_kv_heads`)
+/// and gentle residual-safe scaling so every layer starts with high cosine similarity.
 fn seed_student_layer_from_raw(
     raw: &RawTeacherLayerWeights,
+    t_cfg: &LlamaTeacherConfig,
     student_cfg: &SsmLmConfig,
     device: &WgpuDevice,
 ) -> Result<MambaS6Layer<TrainBackend>> {
@@ -890,14 +980,26 @@ fn seed_student_layer_from_raw(
 
     let d_model = student_cfg.d_model;
     let d_inner = student_cfg.d_inner();
+    let head_dim = t_cfg.head_dim();
+    let kv_rep = (t_cfg.n_heads / t_cfg.n_kv_heads).max(1);
 
-    // raw.v_proj has HF shape [kv_dim, d_model]; Burn Linear expects [d_model, 2*d_inner]
+    // raw.v_proj has HF shape [kv_dim, d_model]; Burn Linear expects [d_model, 2*d_inner].
+    // Expand GQA KV heads across the full `d_model` x-branch while keeping full-variance
+    // Kaiming init on the `z_branch` gate (avoiding silu(z) ~ 0 vanishing gradients!).
     let kv_dim = raw.v_proj_shape[0];
     let (_, _, mut in_vals) = read_f32_vec_2d(s_layer.in_proj.weight.val())?;
-    let copy_cols = kv_dim.min(d_inner);
     for r in 0..d_model {
-        for c in 0..copy_cols {
-            in_vals[r * (2 * d_inner) + c] = raw.v_proj[c * d_model + r] * 0.5;
+        for kv_h in 0..t_cfg.n_kv_heads {
+            for g in 0..kv_rep {
+                let dst_head = kv_h * kv_rep + g;
+                for d in 0..head_dim {
+                    let src_c = kv_h * head_dim + d;
+                    let dst_c = dst_head * head_dim + d;
+                    if src_c < kv_dim && dst_c < d_inner {
+                        in_vals[r * (2 * d_inner) + dst_c] = raw.v_proj[src_c * d_model + r] * 0.5;
+                    }
+                }
+            }
         }
     }
     s_layer.in_proj.weight = Param::from_tensor(
@@ -906,14 +1008,16 @@ fn seed_student_layer_from_raw(
             .require_grad(),
     );
 
-    // raw.o_proj has HF shape [d_model, d_model]; Burn Linear expects [d_inner, d_model]
+    // raw.o_proj has HF shape [d_model, d_model]; Burn Linear expects [d_inner, d_model].
+    // Near-zero ReZero/MOHAWK residual scaling keeps every layer on the teacher's
+    // pretrained SwiGLU MLP manifold at step 0 while preserving non-zero gradients.
     let o_rows = raw.o_proj_shape[1];
     let o_cols = raw.o_proj_shape[0];
     let (_, _, mut out_vals) = read_f32_vec_2d(s_layer.out_proj.weight.val())?;
     let copy_rows = o_rows.min(d_inner);
     for r in 0..copy_rows {
         for c in 0..o_cols.min(d_model) {
-            out_vals[r * d_model + c] = raw.o_proj[c * o_rows + r] * 0.5;
+            out_vals[r * d_model + c] = raw.o_proj[c * o_rows + r] * 0.02;
         }
     }
     s_layer.out_proj.weight = Param::from_tensor(
@@ -1051,16 +1155,38 @@ pub struct DistillConfig {
     pub stage2_kl_steps: usize,
     pub alpha_kl: f32,
     pub lr: f64,
+    #[serde(default = "default_mini_batch_size")]
+    pub mini_batch_size: usize,
+    #[serde(default = "default_stage2_layers")]
+    pub stage2_layers: usize,
+    #[serde(default = "default_top_k_vocab")]
+    pub top_k_vocab: usize,
+    #[serde(default)]
+    pub stage2_lr: Option<f64>,
+}
+
+fn default_mini_batch_size() -> usize {
+    4
+}
+fn default_stage2_layers() -> usize {
+    3
+}
+fn default_top_k_vocab() -> usize {
+    128
 }
 
 impl Default for DistillConfig {
     fn default() -> Self {
         Self {
             temperature: 2.0,
-            stage1_hidden_steps: 6,
-            stage2_kl_steps: 10,
+            stage1_hidden_steps: 24,
+            stage2_kl_steps: 40,
             alpha_kl: 0.7,
-            lr: 1.5e-2,
+            lr: 3.0e-3,
+            mini_batch_size: default_mini_batch_size(),
+            stage2_layers: default_stage2_layers(),
+            top_k_vocab: default_top_k_vocab(),
+            stage2_lr: None,
         }
     }
 }
@@ -1069,10 +1195,98 @@ impl Default for DistillConfig {
 pub struct DistillReport {
     pub stage1_mse_start: f32,
     pub stage1_mse_end: f32,
+    pub stage1_cos_sim_start: f32,
+    pub stage1_cos_sim_end: f32,
     pub stage2_loss_start: f32,
     pub stage2_loss_end: f32,
     pub kl_start: f32,
     pub kl_end: f32,
+    pub teacher_top1_agreement: f32,
+    pub teacher_top5_agreement: f32,
+}
+
+fn cosine_lr(base_lr: f64, step: usize, total_steps: usize) -> f64 {
+    if total_steps <= 1 {
+        return base_lr;
+    }
+    let min_lr = base_lr * 0.1;
+    let progress = (step as f64) / ((total_steps - 1) as f64);
+    min_lr + 0.5 * (base_lr - min_lr) * (1.0 + (std::f64::consts::PI * progress).cos())
+}
+
+/// Outlier-immune per-token RMS-normalized hidden-state alignment loss.
+///
+/// Matches `RMSNorm(student)` against `RMSNorm(teacher)` token-by-token so
+/// Llama/SmolLM2/Qwen2 "massive activations" on token 0 (~500x spikes) never
+/// drown out gradients for content tokens, plus a gentle log-RMS magnitude term.
+fn layer_alignment_loss<B: Backend>(
+    student: Tensor<B, 3>,
+    teacher: Tensor<B, 3>,
+) -> (Tensor<B, 1>, f32, f32) {
+    let s_rms = student
+        .clone()
+        .powf_scalar(2.0)
+        .mean_dim(2)
+        .add_scalar(1e-6)
+        .sqrt();
+    let t_rms = teacher
+        .clone()
+        .powf_scalar(2.0)
+        .mean_dim(2)
+        .add_scalar(1e-6)
+        .sqrt();
+
+    let s_unit = student.div(s_rms.clone());
+    let t_unit = teacher.div(t_rms.clone());
+
+    // Per-token unit-RMS MSE in [0, 4]; equals 2 * (1 - cosine_similarity)
+    let unit_mse = (s_unit.clone() - t_unit.clone()).powf_scalar(2.0).mean();
+    let cos_sim = (s_unit * t_unit).mean_dim(2).mean();
+    let scale_loss = (s_rms.log() - t_rms.log()).powf_scalar(2.0).mean();
+
+    let loss = unit_mse.clone() + scale_loss.mul_scalar(0.1);
+    let unit_mse_val = scalar_f32(unit_mse);
+    let cos_sim_val = scalar_f32(cos_sim);
+    (loss, unit_mse_val, cos_sim_val)
+}
+
+/// Compute Top-1 and Top-5 argmax agreement between student and teacher logits
+/// over `[total_tokens, vocab_sub]`.
+fn compute_teacher_agreement(
+    student_logits: &[f32],
+    teacher_logits: &[f32],
+    total_tokens: usize,
+    vocab_sub: usize,
+) -> (f32, f32) {
+    if total_tokens == 0 || vocab_sub == 0 {
+        return (0.0, 0.0);
+    }
+    let mut top1_hits = 0usize;
+    let mut top5_hits = 0usize;
+    for tok in 0..total_tokens {
+        let s_row = &student_logits[tok * vocab_sub..(tok + 1) * vocab_sub];
+        let t_row = &teacher_logits[tok * vocab_sub..(tok + 1) * vocab_sub];
+
+        let t_best = t_row
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+
+        let mut s_ranked: Vec<(usize, f32)> = s_row.iter().copied().enumerate().collect();
+        s_ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        if s_ranked.first().map(|&(i, _)| i) == Some(t_best) {
+            top1_hits += 1;
+        }
+        if s_ranked.iter().take(5).any(|&(i, _)| i == t_best) {
+            top5_hits += 1;
+        }
+    }
+    (
+        top1_hits as f32 / total_tokens as f32,
+        top5_hits as f32 / total_tokens as f32,
+    )
 }
 
 /// Numerically stable temperature-scaled KL divergence:
@@ -1293,23 +1507,111 @@ fn run_mohawk_stages(
         DistillReport {
             stage1_mse_start,
             stage1_mse_end,
+            stage1_cos_sim_start: 0.0,
+            stage1_cos_sim_end: 0.0,
             stage2_loss_start,
             stage2_loss_end,
             kl_start,
             kl_end,
+            teacher_top1_agreement: 0.0,
+            teacher_top5_agreement: 0.0,
         },
     ))
 }
 
+/// Frozen pretrained SwiGLU MLP block preserved verbatim from the Transformer teacher
+/// (MOHAWK / MambaInLlama): passes exact gradients backward through the MLP into the
+/// trainable `MambaS6Layer` with zero MLP parameter gradients and zero AdamW overhead.
+#[derive(Clone, Debug)]
+struct FrozenSwiGluMlp<B: Backend> {
+    post_norm_w: Tensor<B, 1>,
+    gate_w: Tensor<B, 2>, // [d_model, d_ff]
+    up_w: Tensor<B, 2>,   // [d_model, d_ff]
+    down_w: Tensor<B, 2>, // [d_ff, d_model]
+    eps: f32,
+}
+
+impl<B: Backend> FrozenSwiGluMlp<B> {
+    fn from_raw(raw: &RawTeacherLayerWeights, eps: f32, device: &B::Device) -> Self {
+        let post_norm_w = Tensor::<B, 1>::from_floats(raw.post_attention_layernorm.as_slice(), device);
+        let gate_w = Tensor::<B, 1>::from_floats(raw.gate_proj.as_slice(), device)
+            .reshape(raw.gate_proj_shape)
+            .transpose();
+        let up_w = Tensor::<B, 1>::from_floats(raw.up_proj.as_slice(), device)
+            .reshape(raw.up_proj_shape)
+            .transpose();
+        let down_w = Tensor::<B, 1>::from_floats(raw.down_proj.as_slice(), device)
+            .reshape(raw.down_proj_shape)
+            .transpose();
+        Self {
+            post_norm_w,
+            gate_w,
+            up_w,
+            down_w,
+            eps,
+        }
+    }
+
+    fn forward(&self, h: Tensor<B, 3>) -> Tensor<B, 3> {
+        let variance = h.clone().powf_scalar(2.0).mean_dim(2);
+        let inv_rms = (variance + self.eps).sqrt().recip();
+        let w = self.post_norm_w.clone().unsqueeze::<2>().unsqueeze::<3>();
+        let h_norm = h.clone() * inv_rms * w;
+
+        let gate = silu(h_norm.clone().matmul(self.gate_w.clone().unsqueeze::<3>()));
+        let up = h_norm.matmul(self.up_w.clone().unsqueeze::<3>());
+        let mlp = (gate * up).matmul(self.down_w.clone().unsqueeze::<3>());
+        h + mlp
+    }
+}
+
 #[derive(Module, Debug)]
 struct Stage2Tail<B: Backend> {
-    layer: MambaS6Layer<B>,
+    layers: Vec<MambaS6Layer<B>>,
     norm_f: RmsNorm<B>,
+}
+
+impl<B: Backend> Stage2Tail<B> {
+    fn forward(&self, mut h: Tensor<B, 3>, mlps: &[FrozenSwiGluMlp<B>]) -> Tensor<B, 3> {
+        for (layer, mlp) in self.layers.iter().zip(mlps.iter()) {
+            h = mlp.forward(layer.forward(h));
+        }
+        self.norm_f.forward(h)
+    }
+}
+
+fn extract_raw_mlp_tensors(
+    layer_idx: usize,
+    raw: &RawTeacherLayerWeights,
+) -> Vec<ExtractedTensorF32> {
+    let p = format!("backbone.layers.{layer_idx}.mlp");
+    vec![
+        (
+            format!("{p}.post_norm.weight"),
+            vec![raw.post_attention_layernorm.len() as u64],
+            raw.post_attention_layernorm.clone(),
+        ),
+        (
+            format!("{p}.gate_proj.weight"),
+            vec![raw.gate_proj_shape[0] as u64, raw.gate_proj_shape[1] as u64],
+            raw.gate_proj.clone(),
+        ),
+        (
+            format!("{p}.up_proj.weight"),
+            vec![raw.up_proj_shape[0] as u64, raw.up_proj_shape[1] as u64],
+            raw.up_proj.clone(),
+        ),
+        (
+            format!("{p}.down_proj.weight"),
+            vec![raw.down_proj_shape[0] as u64, raw.down_proj_shape[1] as u64],
+            raw.down_proj.clone(),
+        ),
+    ]
 }
 
 /// Complete end-to-end pure Rust **Out-of-Core Layer-Wise Streaming MOHAWK** pipeline:
 /// HF Transformer directory (`.safetensors` mmap) → bounded 3-thread pipeline
-/// (`Prefetcher -> GPU Layer-Wise Stage 1 + Top-K Stage 2 -> Streaming Quantizer/Writer`)
+/// (`Prefetcher -> GPU Layer-Wise Stage 1 + Multi-Layer Top-K Stage 2 -> Streaming Quantizer/Writer`)
 /// → page-aligned `.bssm` (`F32`/`Q8_0`/`Q4_0`) in **`O(1 layer)` VRAM & RAM**.
 ///
 /// Scales cleanly from 135M → 0.5B → 7B+ teachers on 6 GiB consumer GPUs without OOM.
@@ -1325,9 +1627,10 @@ pub fn migrate_hf_transformer_to_bssm(
     ensure!(!token_sequences.is_empty(), "need at least one token sequence for distillation");
     let seq_len = token_sequences[0].len();
     ensure!(seq_len >= 2, "sequences must have length >= 2 (input + target shift)");
-    let batch_size = token_sequences.len();
+    let num_seqs = token_sequences.len();
     let eff_len = seq_len - 1;
-    let total_tokens = batch_size * eff_len;
+    let total_tokens = num_seqs * eff_len;
+    let mini_bs = distill_cfg.mini_batch_size.clamp(1, num_seqs);
 
     let mut flat_in: Vec<usize> = Vec::with_capacity(total_tokens);
     let mut flat_tgt: Vec<i32> = Vec::with_capacity(total_tokens);
@@ -1362,7 +1665,7 @@ pub fn migrate_hf_transformer_to_bssm(
         tied_embeddings: t_cfg.tied_embeddings,
     };
 
-    let mut flags = 0u32;
+    let mut flags = FLAG_HAS_MLP;
     if reversible {
         flags |= FLAG_REVERSIBLE_COUPLING;
     }
@@ -1386,8 +1689,8 @@ pub fn migrate_hf_transformer_to_bssm(
         flags,
     };
 
-    // 2 global tensors (embeddings + norm_f) + optional untied lm_head + 10 tensors/layer
-    let max_tensors = 3 + t_cfg.n_layers * 10;
+    // 2 global tensors (embeddings + norm_f) + optional untied lm_head + 14 tensors/layer (10 Mamba + 4 SwiGLU MLP)
+    let max_tensors = 3 + t_cfg.n_layers * 14;
     let mut writer = BssmStreamWriter::create(out_bssm, &out_cfg, max_tensors)?;
 
     // 1. Stream embeddings (and optional untied lm_head) directly mmap -> quantize -> disk,
@@ -1402,7 +1705,7 @@ pub fn migrate_hf_transformer_to_bssm(
         store.stream_2d_to_bssm("lm_head.weight", "lm_head.weight", target_quant, &mut writer)?;
     }
 
-    // 2. Lookup ONLY the calibration token rows from mmap (< 1 MiB, never loads full vocab to GPU)
+    // 2. Lookup ONLY the calibration token rows from mmap (< few MiB, never loads full vocab to GPU)
     let (emb_cols, h_init) = store.read_2d_rows_f32("model.embed_tokens.weight", &flat_in)?;
     ensure!(
         emb_cols == t_cfg.d_model,
@@ -1412,18 +1715,32 @@ pub fn migrate_hf_transformer_to_bssm(
 
     let device = WgpuDevice::default();
     let causal_mask = build_causal_mask::<Wgpu>(eff_len, &device);
+    let (rope_cos, rope_sin) =
+        build_rope_tables::<Wgpu>(eff_len, t_cfg.head_dim(), t_cfg.rope_theta, &device);
     let n_layers = t_cfg.n_layers;
+    let seq_stride = eff_len * t_cfg.d_model;
+    let stage2_window = if distill_cfg.stage2_kl_steps > 0 {
+        distill_cfg.stage2_layers.clamp(1, n_layers)
+    } else {
+        0
+    };
+    let stage2_start_layer = n_layers.saturating_sub(stage2_window);
 
     let mut stage1_mse_start_sum = 0.0f32;
     let mut stage1_mse_end_sum = 0.0f32;
+    let mut stage1_cos_start_sum = 0.0f32;
+    let mut stage1_cos_end_sum = 0.0f32;
     let mut stage2_loss_start = 0.0f32;
     let mut stage2_loss_end = 0.0f32;
     let mut kl_start = 0.0f32;
     let mut kl_end = 0.0f32;
+    let mut teacher_top1_agreement = 0.0f32;
+    let mut teacher_top5_agreement = 0.0f32;
 
     // 3. Bounded 3-thread streaming pipeline (`sync_channel(1)` = strict O(1 layer) RAM/VRAM):
     //    - Thread 1 (Prefetcher): decodes layer L+1 from mmap while GPU trains layer L
-    //    - Thread 2 (GPU main): teacher[L] forward -> drop teacher -> student[L] Stage 1 (+ Stage 2 on last layer) -> drop student
+    //    - Thread 2 (GPU main): teacher[L] forward (RoPE) -> drop teacher -> student[L] Stage 1
+    //      (+ multi-layer Top-K Stage 2 on the final window) -> drop student
     //    - Thread 3 (Quantizer/Writer): parallel-quantizes layer L-1 and streams to `.bssm`
     let (tx_teacher, rx_teacher) = sync_channel::<Result<(usize, RawTeacherLayerWeights)>>(1);
     let (tx_export, rx_export) = sync_channel::<Vec<(String, Vec<u64>, Vec<f32>)>>(1);
@@ -1453,207 +1770,405 @@ pub fn migrate_hf_transformer_to_bssm(
 
         let mut h_teacher_in = h_init.clone();
         let mut h_student_in = h_init;
+        let mut stage2_in_cache: Option<Vec<f32>> = None;
+        let mut stage2_held_layers: Vec<(usize, MambaS6Layer<TrainBackend>)> =
+            Vec::with_capacity(stage2_window);
+        let mut stage2_held_mlps: Vec<FrozenSwiGluMlp<TrainBackend>> =
+            Vec::with_capacity(stage2_window);
 
         let gpu_res: Result<()> = (|| {
+            let n_mbs = num_seqs.div_ceil(mini_bs);
             for expected_idx in 0..n_layers {
                 let (layer_idx, raw_teacher) = rx_teacher
                     .recv()
                     .map_err(|_| anyhow!("prefetcher channel closed at layer {expected_idx}"))??;
                 ensure!(layer_idx == expected_idx, "layer order mismatch");
 
-                // 3a. Teacher single-layer forward (no grad), then IMMEDIATELY drop teacher layer
-                let h_teacher_out: Vec<f32> = if distill_cfg.stage1_hidden_steps > 0
-                    || distill_cfg.stage2_kl_steps > 0
-                {
-                    let t_layer = LlamaTeacherLayer::<Wgpu>::from_raw_weights(
-                        &t_cfg,
-                        &raw_teacher,
-                        &device,
-                    )?;
-                    let t_in = Tensor::<Wgpu, 1>::from_floats(h_teacher_in.as_slice(), &device)
-                        .reshape([batch_size, eff_len, t_cfg.d_model]);
-                    let t_out = t_layer.forward(t_in, &causal_mask);
-                    let out_vec = t_out
-                        .into_data()
-                        .as_slice::<f32>()
-                        .map_err(|e| anyhow!("teacher layer {layer_idx} read error: {e:?}"))?
-                        .to_vec();
-                    drop(t_layer);
-                    out_vec
-                } else {
-                    Vec::new()
-                };
+                // Save student input right before the Stage 2 refinement window begins
+                if stage2_window > 0 && layer_idx == stage2_start_layer {
+                    stage2_in_cache = Some(h_student_in.clone());
+                }
 
-                // 3b. Seed single student MambaS6Layer from raw teacher weights, then drop raw_teacher
-                let mut s_layer = seed_student_layer_from_raw(&raw_teacher, &student_cfg, &device)?;
+                // 3a. Teacher single-layer forward in mini-batches (with exact RoPE),
+                //     capturing BOTH post-attention target (for Mamba mixer Stage 1) AND
+                //     post-MLP hidden state (for next layer / Stage 2 logits).
+                let (h_teacher_after_attn, h_teacher_out): (Vec<f32>, Vec<f32>) =
+                    if distill_cfg.stage1_hidden_steps > 0 || distill_cfg.stage2_kl_steps > 0 {
+                        let t_layer = LlamaTeacherLayer::<Wgpu>::from_raw_weights(
+                            &t_cfg,
+                            &raw_teacher,
+                            &device,
+                        )?;
+                        let mut attn_all = Vec::with_capacity(num_seqs * seq_stride);
+                        let mut out_all = Vec::with_capacity(num_seqs * seq_stride);
+                        for s0 in (0..num_seqs).step_by(mini_bs) {
+                            let s1 = (s0 + mini_bs).min(num_seqs);
+                            let cur_b = s1 - s0;
+                            let slice = &h_teacher_in[s0 * seq_stride..s1 * seq_stride];
+                            let t_in = Tensor::<Wgpu, 1>::from_floats(slice, &device)
+                                .reshape([cur_b, eff_len, t_cfg.d_model]);
+                            let t_attn =
+                                t_layer.forward_attn_only(t_in, &causal_mask, &rope_cos, &rope_sin);
+                            let t_out = t_layer.forward_mlp_only(t_attn.clone());
+                            let attn_chunk = t_attn
+                                .into_data()
+                                .as_slice::<f32>()
+                                .map_err(|e| anyhow!("teacher attn {layer_idx} read error: {e:?}"))?
+                                .to_vec();
+                            let out_chunk = t_out
+                                .into_data()
+                                .as_slice::<f32>()
+                                .map_err(|e| anyhow!("teacher layer {layer_idx} read error: {e:?}"))?
+                                .to_vec();
+                            attn_all.extend_from_slice(&attn_chunk);
+                            out_all.extend_from_slice(&out_chunk);
+                        }
+                        drop(t_layer);
+                        (attn_all, out_all)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+
+                // 3b. Preserve exact pretrained SwiGLU MLP (streamed directly to Q4_0 .bssm
+                //     and mounted frozen in GPU for student forward + Stage 2 backprop), then
+                //     GQA-seed the student Mamba mixer and immediately drop raw_teacher.
+                let mlp_export_batch = extract_raw_mlp_tensors(layer_idx, &raw_teacher);
+                let frozen_mlp =
+                    FrozenSwiGluMlp::<TrainBackend>::from_raw(&raw_teacher, t_cfg.rms_norm_eps, &device);
+                let mut s_layer =
+                    seed_student_layer_from_raw(&raw_teacher, &t_cfg, &student_cfg, &device)?;
                 drop(raw_teacher);
 
-                // 3c. Stage 1 — Local single-layer Hidden-State MSE alignment (O(1 layer) VRAM!)
+                // Stream the frozen pretrained MLP tensors immediately to Thread 3
+                tx_export
+                    .send(mlp_export_batch)
+                    .map_err(|_| anyhow!("writer thread terminated early"))?;
+
+                // 3c. Stage 1 — Align Mamba mixer ONLY to Teacher Self-Attention (`h_teacher_after_attn`)
+                //     with outlier-immune RMS-normalized loss + cosine LR decay.
+                let mut l_mse_start = 0.0f32;
+                let mut l_mse_end = 0.0f32;
+                let mut l_cos_start = 0.0f32;
+                let mut l_cos_end = 0.0f32;
                 if distill_cfg.stage1_hidden_steps > 0 {
-                    let s_in_t =
-                        Tensor::<TrainBackend, 1>::from_floats(h_student_in.as_slice(), &device)
-                            .reshape([batch_size, eff_len, t_cfg.d_model]);
-                    let t_target =
-                        Tensor::<TrainBackend, 1>::from_floats(h_teacher_out.as_slice(), &device)
-                            .reshape([batch_size, eff_len, t_cfg.d_model]);
+                    let eval_b = mini_bs.min(num_seqs);
+                    let eval_in = Tensor::<TrainBackend, 1>::from_floats(
+                        &h_student_in[..eval_b * seq_stride],
+                        &device,
+                    )
+                    .reshape([eval_b, eff_len, t_cfg.d_model]);
+                    let eval_tgt = Tensor::<TrainBackend, 1>::from_floats(
+                        &h_teacher_after_attn[..eval_b * seq_stride],
+                        &device,
+                    )
+                    .reshape([eval_b, eff_len, t_cfg.d_model]);
+                    let (_, m0, c0) = layer_alignment_loss(s_layer.forward(eval_in.clone()), eval_tgt.clone());
+                    l_mse_start = m0;
+                    l_cos_start = c0;
+
                     let mut optim = AdamWConfig::new()
                         .with_weight_decay(1e-4)
                         .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
                         .init();
 
-                    let mut l_start = 0.0f32;
-                    let mut l_end = 0.0f32;
                     for step in 0..distill_cfg.stage1_hidden_steps {
-                        let s_out = s_layer.forward(s_in_t.clone());
-                        let loss = (s_out - t_target.clone()).powf_scalar(2.0).mean();
-                        let val = scalar_f32(loss.clone());
-                        if step == 0 {
-                            l_start = val;
-                        }
-                        l_end = val;
+                        let mb_idx = step % n_mbs;
+                        let s0 = mb_idx * mini_bs;
+                        let s1 = (s0 + mini_bs).min(num_seqs);
+                        let cur_b = s1 - s0;
+                        let s_in_t = Tensor::<TrainBackend, 1>::from_floats(
+                            &h_student_in[s0 * seq_stride..s1 * seq_stride],
+                            &device,
+                        )
+                        .reshape([cur_b, eff_len, t_cfg.d_model]);
+                        let t_target = Tensor::<TrainBackend, 1>::from_floats(
+                            &h_teacher_after_attn[s0 * seq_stride..s1 * seq_stride],
+                            &device,
+                        )
+                        .reshape([cur_b, eff_len, t_cfg.d_model]);
+
+                        let s_out = s_layer.forward(s_in_t);
+                        let (loss, _, _) = layer_alignment_loss(s_out, t_target);
+                        let step_lr =
+                            cosine_lr(distill_cfg.lr, step, distill_cfg.stage1_hidden_steps);
                         let grads = GradientsParams::from_grads(loss.backward(), &s_layer);
-                        s_layer = optim.step(distill_cfg.lr, s_layer, grads);
+                        s_layer = optim.step(step_lr, s_layer, grads);
                     }
-                    stage1_mse_start_sum += l_start;
-                    stage1_mse_end_sum += l_end;
+
+                    let (_, m1, c1) = layer_alignment_loss(s_layer.forward(eval_in), eval_tgt);
+                    l_mse_end = m1;
+                    l_cos_end = c1;
+                    stage1_mse_start_sum += l_mse_start;
+                    stage1_mse_end_sum += l_mse_end;
+                    stage1_cos_start_sum += l_cos_start;
+                    stage1_cos_end_sum += l_cos_end;
                 }
 
-                // 3d. Final layer: optional Stage 2 Top-K Sparse KL + CE over frozen sub-vocab
-                if layer_idx == n_layers - 1 {
-                    let teacher_norm_w = store.read_1d_f32("model.norm.weight")?;
-                    let final_norm_w = if distill_cfg.stage2_kl_steps > 0 {
-                        let h_teacher_normed =
-                            rmsnorm_cpu(&h_teacher_out, &teacher_norm_w, t_cfg.rms_norm_eps);
-                        let head_name = if !t_cfg.tied_embeddings && store.has_tensor("lm_head.weight")
-                        {
-                            "lm_head.weight"
-                        } else {
-                            "model.embed_tokens.weight"
-                        };
-                        let sub = store.compute_topk_teacher_subproblem(
-                            head_name,
-                            &h_teacher_normed,
-                            total_tokens,
-                            t_cfg.d_model,
-                            &flat_tgt,
-                            64,
-                        )?;
-                        let u = sub.active_vocab_len;
-
-                        let mut norm_f = RmsNorm::<TrainBackend>::new(
-                            t_cfg.d_model,
-                            t_cfg.rms_norm_eps,
-                            &device,
-                        );
-                        norm_f.weight = Param::from_tensor(
-                            Tensor::<TrainBackend, 1>::from_floats(
-                                teacher_norm_w.as_slice(),
-                                &device,
-                            )
-                            .require_grad(),
-                        );
-
-                        let mut tail = Stage2Tail {
-                            layer: s_layer,
-                            norm_f,
-                        };
-                        let s_in_t =
-                            Tensor::<TrainBackend, 1>::from_floats(h_student_in.as_slice(), &device)
-                                .reshape([batch_size, eff_len, t_cfg.d_model]);
-                        // Frozen sub-vocab projection [d_model, U] (< 4 MiB even on 152k vocab!)
-                        let sub_head = Tensor::<TrainBackend, 1>::from_floats(
-                            sub.sub_lm_head_t.as_slice(),
-                            &device,
-                        )
-                        .reshape([t_cfg.d_model, u]);
-                        let teacher_logits = Tensor::<TrainBackend, 1>::from_floats(
-                            sub.teacher_sub_logits.as_slice(),
-                            &device,
-                        )
-                        .reshape([total_tokens, u]);
-                        let s_targets = Tensor::<TrainBackend, 1, Int>::from_ints(
-                            sub.sub_targets.as_slice(),
-                            &device,
-                        );
-
-                        let criterion = CrossEntropyLossConfig::new().init(&device);
-                        let mut optim = AdamWConfig::new()
-                            .with_weight_decay(1e-4)
-                            .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-                            .init();
-
-                        for step in 0..distill_cfg.stage2_kl_steps {
-                            let h_out = tail.norm_f.forward(tail.layer.forward(s_in_t.clone()));
-                            let s_logits = h_out
-                                .reshape([total_tokens, t_cfg.d_model])
-                                .matmul(sub_head.clone());
-                            let kl = kl_divergence_loss(
-                                s_logits.clone(),
-                                teacher_logits.clone(),
-                                distill_cfg.temperature,
-                            );
-                            let ce = criterion.forward(s_logits, s_targets.clone());
-                            let loss = kl
-                                .clone()
-                                .mul_scalar(distill_cfg.alpha_kl)
-                                .add(ce.mul_scalar(1.0 - distill_cfg.alpha_kl));
-
-                            let l_val = scalar_f32(loss.clone());
-                            let kl_val = scalar_f32(kl);
-                            if step == 0 {
-                                stage2_loss_start = l_val;
-                                kl_start = kl_val;
-                            }
-                            stage2_loss_end = l_val;
-                            kl_end = kl_val;
-
-                            let grads = GradientsParams::from_grads(loss.backward(), &tail);
-                            tail = optim.step(distill_cfg.lr, tail, grads);
-                        }
-
-                        s_layer = tail.layer;
-                        read_f32_vec_1d(tail.norm_f.weight.val())?
-                    } else {
-                        teacher_norm_w
-                    };
-
-                    let mut batch = s_layer.extract_bssm_tensors(layer_idx)?;
-                    batch.push((
-                        "backbone.norm_f.weight".to_string(),
-                        vec![t_cfg.d_model as u64],
-                        final_norm_w,
-                    ));
-                    tx_export
-                        .send(batch)
-                        .map_err(|_| anyhow!("writer thread terminated early"))?;
-                    drop(s_layer);
-                } else {
-                    // Advance detached student hidden state to layer L+1
-                    if distill_cfg.stage1_hidden_steps > 0 || distill_cfg.stage2_kl_steps > 0 {
+                // Advance detached hidden states through Mamba mixer + preserved SwiGLU MLP
+                if layer_idx + 1 < n_layers
+                    && (distill_cfg.stage1_hidden_steps > 0 || distill_cfg.stage2_kl_steps > 0)
+                {
+                    let mut next_student = Vec::with_capacity(num_seqs * seq_stride);
+                    for s0 in (0..num_seqs).step_by(mini_bs) {
+                        let s1 = (s0 + mini_bs).min(num_seqs);
+                        let cur_b = s1 - s0;
                         let s_in_eval = Tensor::<TrainBackend, 1>::from_floats(
-                            h_student_in.as_slice(),
+                            &h_student_in[s0 * seq_stride..s1 * seq_stride],
                             &device,
                         )
-                        .reshape([batch_size, eff_len, t_cfg.d_model]);
-                        let s_next = s_layer.forward(s_in_eval);
-                        h_student_in = s_next
+                        .reshape([cur_b, eff_len, t_cfg.d_model]);
+                        let s_after_attn = s_layer.forward(s_in_eval);
+                        let s_next = frozen_mlp.forward(s_after_attn);
+                        let chunk = s_next
                             .into_data()
                             .as_slice::<f32>()
                             .map_err(|e| anyhow!("student layer {layer_idx} read error: {e:?}"))?
                             .to_vec();
-                        h_teacher_in = h_teacher_out;
+                        next_student.extend_from_slice(&chunk);
                     }
-                    let batch = s_layer.extract_bssm_tensors(layer_idx)?;
+                    h_student_in = next_student;
+                }
+                if distill_cfg.stage1_hidden_steps > 0 || distill_cfg.stage2_kl_steps > 0 {
+                    h_teacher_in = h_teacher_out;
+                }
+
+                // 3d. Export Mamba mixer immediately unless held inside the final Stage 2 window
+                if stage2_window > 0 && layer_idx >= stage2_start_layer {
+                    stage2_held_layers.push((layer_idx, s_layer));
+                    stage2_held_mlps.push(frozen_mlp);
+                } else {
+                    let mut batch = s_layer.extract_bssm_tensors(layer_idx)?;
+                    if layer_idx == n_layers - 1 {
+                        let teacher_norm_w = store.read_1d_f32("model.norm.weight")?;
+                        batch.push((
+                            "backbone.norm_f.weight".to_string(),
+                            vec![t_cfg.d_model as u64],
+                            teacher_norm_w,
+                        ));
+                    }
                     tx_export
                         .send(batch)
                         .map_err(|_| anyhow!("writer thread terminated early"))?;
                     drop(s_layer);
+                    drop(frozen_mlp);
                 }
 
                 eprintln!(
-                    "[bgust-distill] layer {}/{n_layers} streamed & quantized ({target_quant:?})",
+                    "[bgust-distill] layer {}/{n_layers} | rel_mse {l_mse_start:.4}->{l_mse_end:.4} | cos {l_cos_start:.4}->{l_cos_end:.4}",
                     layer_idx + 1
                 );
+
+                // 3e. After last layer: run Multi-Layer Stage 2 Top-K Sparse KL + CE + Agreement eval
+                if layer_idx == n_layers - 1 && stage2_window > 0 {
+                    let teacher_norm_w = store.read_1d_f32("model.norm.weight")?;
+                    let h_teacher_normed =
+                        rmsnorm_cpu(&h_teacher_in, &teacher_norm_w, t_cfg.rms_norm_eps);
+                    let head_name = if !t_cfg.tied_embeddings && store.has_tensor("lm_head.weight")
+                    {
+                        "lm_head.weight"
+                    } else {
+                        "model.embed_tokens.weight"
+                    };
+                    let sub = store.compute_topk_teacher_subproblem(
+                        head_name,
+                        &h_teacher_normed,
+                        total_tokens,
+                        t_cfg.d_model,
+                        &flat_tgt,
+                        distill_cfg.top_k_vocab.max(16),
+                    )?;
+                    let u = sub.active_vocab_len;
+
+                    let mut norm_f = RmsNorm::<TrainBackend>::new(
+                        t_cfg.d_model,
+                        t_cfg.rms_norm_eps,
+                        &device,
+                    );
+                    norm_f.weight = Param::from_tensor(
+                        Tensor::<TrainBackend, 1>::from_floats(teacher_norm_w.as_slice(), &device)
+                            .require_grad(),
+                    );
+
+                    let held_indices: Vec<usize> =
+                        stage2_held_layers.iter().map(|(idx, _)| *idx).collect();
+                    let held_mods: Vec<MambaS6Layer<TrainBackend>> =
+                        stage2_held_layers.into_iter().map(|(_, m)| m).collect();
+                    let mut tail = Stage2Tail {
+                        layers: held_mods,
+                        norm_f,
+                    };
+
+                    let stage2_in_all = stage2_in_cache
+                        .take()
+                        .ok_or_else(|| anyhow!("missing Stage 2 cached input hidden state"))?;
+                    // Frozen sub-vocab projection [d_model, U] (< few MiB even on 152k vocab!)
+                    let sub_head = Tensor::<TrainBackend, 1>::from_floats(
+                        sub.sub_lm_head_t.as_slice(),
+                        &device,
+                    )
+                    .reshape([t_cfg.d_model, u]);
+
+                    let criterion = CrossEntropyLossConfig::new().init(&device);
+                    let mut optim = AdamWConfig::new()
+                        .with_weight_decay(1e-4)
+                        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
+                        .init();
+                    let s2_base_lr = distill_cfg.stage2_lr.unwrap_or(distill_cfg.lr * 0.5);
+
+                    // Apples-to-apples Stage 2 start evaluation on mini-batch 0
+                    let eval_b = mini_bs.min(num_seqs);
+                    let eval_toks = eval_b * eff_len;
+                    let eval_s2_in = Tensor::<TrainBackend, 1>::from_floats(
+                        &stage2_in_all[..eval_b * seq_stride],
+                        &device,
+                    )
+                    .reshape([eval_b, eff_len, t_cfg.d_model]);
+                    let eval_t_logits = Tensor::<TrainBackend, 1>::from_floats(
+                        &sub.teacher_sub_logits[..eval_toks * u],
+                        &device,
+                    )
+                    .reshape([eval_toks, u]);
+                    let eval_targets = Tensor::<TrainBackend, 1, Int>::from_ints(
+                        &sub.sub_targets[..eval_toks],
+                        &device,
+                    );
+                    {
+                        let s0_logits = tail
+                            .forward(eval_s2_in.clone(), &stage2_held_mlps)
+                            .reshape([eval_toks, t_cfg.d_model])
+                            .matmul(sub_head.clone());
+                        let kl0 = kl_divergence_loss(
+                            s0_logits.clone(),
+                            eval_t_logits.clone(),
+                            distill_cfg.temperature,
+                        );
+                        let ce0 = criterion.forward(s0_logits, eval_targets.clone());
+                        let loss0 = kl0
+                            .clone()
+                            .mul_scalar(distill_cfg.alpha_kl)
+                            .add(ce0.mul_scalar(1.0 - distill_cfg.alpha_kl));
+                        stage2_loss_start = scalar_f32(loss0);
+                        kl_start = scalar_f32(kl0);
+                    }
+
+                    for step in 0..distill_cfg.stage2_kl_steps {
+                        let mb_idx = step % n_mbs;
+                        let s0 = mb_idx * mini_bs;
+                        let s1 = (s0 + mini_bs).min(num_seqs);
+                        let cur_b = s1 - s0;
+                        let tok0 = s0 * eff_len;
+                        let tok1 = s1 * eff_len;
+                        let cur_toks = cur_b * eff_len;
+
+                        let s_in_t = Tensor::<TrainBackend, 1>::from_floats(
+                            &stage2_in_all[s0 * seq_stride..s1 * seq_stride],
+                            &device,
+                        )
+                        .reshape([cur_b, eff_len, t_cfg.d_model]);
+                        let teacher_logits = Tensor::<TrainBackend, 1>::from_floats(
+                            &sub.teacher_sub_logits[tok0 * u..tok1 * u],
+                            &device,
+                        )
+                        .reshape([cur_toks, u]);
+                        let s_targets = Tensor::<TrainBackend, 1, Int>::from_ints(
+                            &sub.sub_targets[tok0..tok1],
+                            &device,
+                        );
+
+                        let h_out = tail.forward(s_in_t, &stage2_held_mlps);
+                        let s_logits = h_out
+                            .reshape([cur_toks, t_cfg.d_model])
+                            .matmul(sub_head.clone());
+                        let kl = kl_divergence_loss(
+                            s_logits.clone(),
+                            teacher_logits,
+                            distill_cfg.temperature,
+                        );
+                        let ce = criterion.forward(s_logits, s_targets);
+                        let loss = kl
+                            .mul_scalar(distill_cfg.alpha_kl)
+                            .add(ce.mul_scalar(1.0 - distill_cfg.alpha_kl));
+
+                        let step_lr = cosine_lr(s2_base_lr, step, distill_cfg.stage2_kl_steps);
+                        let grads = GradientsParams::from_grads(loss.backward(), &tail);
+                        tail = optim.step(step_lr, tail, grads);
+                    }
+
+                    // Apples-to-apples Stage 2 end evaluation on mini-batch 0
+                    {
+                        let s1_logits = tail
+                            .forward(eval_s2_in, &stage2_held_mlps)
+                            .reshape([eval_toks, t_cfg.d_model])
+                            .matmul(sub_head.clone());
+                        let kl1 = kl_divergence_loss(
+                            s1_logits.clone(),
+                            eval_t_logits,
+                            distill_cfg.temperature,
+                        );
+                        let ce1 = criterion.forward(s1_logits, eval_targets);
+                        let loss1 = kl1
+                            .clone()
+                            .mul_scalar(distill_cfg.alpha_kl)
+                            .add(ce1.mul_scalar(1.0 - distill_cfg.alpha_kl));
+                        stage2_loss_end = scalar_f32(loss1);
+                        kl_end = scalar_f32(kl1);
+                    }
+
+                    // Evaluate Teacher-vs-Student Top-1 & Top-5 agreement across all calibration tokens
+                    let mut student_all_sub_logits = Vec::with_capacity(total_tokens * u);
+                    for s0 in (0..num_seqs).step_by(mini_bs) {
+                        let s1 = (s0 + mini_bs).min(num_seqs);
+                        let cur_b = s1 - s0;
+                        let cur_toks = cur_b * eff_len;
+                        let s_in_eval = Tensor::<TrainBackend, 1>::from_floats(
+                            &stage2_in_all[s0 * seq_stride..s1 * seq_stride],
+                            &device,
+                        )
+                        .reshape([cur_b, eff_len, t_cfg.d_model]);
+                        let s_logits = tail
+                            .forward(s_in_eval, &stage2_held_mlps)
+                            .reshape([cur_toks, t_cfg.d_model])
+                            .matmul(sub_head.clone());
+                        let chunk = s_logits
+                            .into_data()
+                            .as_slice::<f32>()
+                            .map_err(|e| anyhow!("stage2 eval read error: {e:?}"))?
+                            .to_vec();
+                        student_all_sub_logits.extend_from_slice(&chunk);
+                    }
+                    let (top1, top5) = compute_teacher_agreement(
+                        &student_all_sub_logits,
+                        &sub.teacher_sub_logits,
+                        total_tokens,
+                        u,
+                    );
+                    teacher_top1_agreement = top1;
+                    teacher_top5_agreement = top5;
+                    eprintln!(
+                        "[bgust-distill] stage2 ({stage2_window} layers + frozen MLP, U={u} vocab) | loss {stage2_loss_start:.4}->{stage2_loss_end:.4} | kl {kl_start:.4}->{kl_end:.4} | top1={:.1}% top5={:.1}%",
+                        top1 * 100.0,
+                        top5 * 100.0
+                    );
+
+                    // Stream all refined Stage 2 Mamba mixers + norm_f to writer
+                    let final_norm_w = read_f32_vec_1d(tail.norm_f.weight.val())?;
+                    let mut refined_layers = tail.layers.into_iter();
+                    for idx in held_indices {
+                        let layer_mod = refined_layers.next().expect("held layer count matches");
+                        let mut batch = layer_mod.extract_bssm_tensors(idx)?;
+                        if idx == n_layers - 1 {
+                            batch.push((
+                                "backbone.norm_f.weight".to_string(),
+                                vec![t_cfg.d_model as u64],
+                                final_norm_w.clone(),
+                            ));
+                        }
+                        tx_export
+                            .send(batch)
+                            .map_err(|_| anyhow!("writer thread terminated early"))?;
+                    }
+                    break;
+                }
             }
             Ok(())
         })();
@@ -1676,10 +2191,14 @@ pub fn migrate_hf_transformer_to_bssm(
     Ok(DistillReport {
         stage1_mse_start: stage1_mse_start_sum * inv_layers,
         stage1_mse_end: stage1_mse_end_sum * inv_layers,
+        stage1_cos_sim_start: stage1_cos_start_sum * inv_layers,
+        stage1_cos_sim_end: stage1_cos_end_sum * inv_layers,
         stage2_loss_start,
         stage2_loss_end,
         kl_start,
         kl_end,
+        teacher_top1_agreement,
+        teacher_top5_agreement,
     })
 }
 
@@ -1766,6 +2285,7 @@ mod tests {
             d_ff: 64,
             vocab_size: 64,
             rms_norm_eps: 1e-5,
+            rope_theta: 10_000.0,
             tied_embeddings: true,
         };
         let teacher = LlamaTeacher::<Wgpu>::new(&t_cfg, &device).unwrap();
@@ -1787,6 +2307,7 @@ mod tests {
             stage2_kl_steps: 8,
             alpha_kl: 0.7,
             lr: 2e-2,
+            ..DistillConfig::default()
         };
 
         let batches = vec![vec![1, 5, 12, 7, 3, 9], vec![2, 8, 4, 15, 6, 11]];
@@ -1902,10 +2423,14 @@ mod tests {
         let out_bssm = NamedTempFile::new().unwrap();
         let d_cfg = DistillConfig {
             temperature: 2.0,
-            stage1_hidden_steps: 4,
-            stage2_kl_steps: 6,
+            stage1_hidden_steps: 6,
+            stage2_kl_steps: 8,
             alpha_kl: 0.7,
             lr: 2e-2,
+            mini_batch_size: 2,
+            stage2_layers: 2,
+            top_k_vocab: 32,
+            stage2_lr: Some(1e-2),
         };
         let batches = vec![vec![1, 5, 12, 7, 3, 9], vec![2, 8, 4, 15, 6, 11]];
         let report = migrate_hf_transformer_to_bssm(
@@ -1921,12 +2446,28 @@ mod tests {
 
         assert!(
             report.stage1_mse_end < report.stage1_mse_start,
-            "Layer-wise Stage 1 MSE must drop: {:?}",
+            "Layer-wise Stage 1 relative MSE must drop: {:?}",
+            report
+        );
+        assert!(
+            report.stage1_cos_sim_end >= report.stage1_cos_sim_start,
+            "Layer-wise Stage 1 cosine similarity must improve: {:?}",
             report
         );
         assert!(
             report.stage2_loss_end < report.stage2_loss_start,
-            "Top-K Stage 2 loss must drop: {:?}",
+            "Multi-layer Top-K Stage 2 loss must drop: {:?}",
+            report
+        );
+        assert!(
+            report.kl_start.is_finite() && report.kl_end.is_finite(),
+            "Multi-layer Top-K Stage 2 KL must be finite: {:?}",
+            report
+        );
+        assert!(
+            (0.0..=1.0).contains(&report.teacher_top1_agreement)
+                && (0.0..=1.0).contains(&report.teacher_top5_agreement),
+            "Teacher agreement metrics must be valid probabilities: {:?}",
             report
         );
 
@@ -1936,5 +2477,28 @@ mod tests {
         let mut engine = MambaModel::from_bssm(bssm).unwrap();
         let logits = engine.forward_token(1).unwrap();
         assert!(logits.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn rope_preserves_vector_norms_and_encodes_position() {
+        let device = WgpuDevice::default();
+        let (cos, sin) = build_rope_tables::<Wgpu>(4, 8, 10_000.0, &device);
+        let base = vec![0.5f32; 4 * 8];
+        let x = Tensor::<Wgpu, 1>::from_floats(base.as_slice(), &device).reshape([1, 1, 4, 8]);
+        let rot = apply_rope(x.clone(), &cos, &sin);
+
+        let orig_vals = x.into_data().as_slice::<f32>().unwrap().to_vec();
+        let rot_vals = rot.into_data().as_slice::<f32>().unwrap().to_vec();
+
+        // Position 0 has angle 0 => unchanged; later positions rotated with exact L2 norm preservation
+        for pos in 0..4 {
+            let o_sq: f32 = orig_vals[pos * 8..(pos + 1) * 8].iter().map(|v| v * v).sum();
+            let r_sq: f32 = rot_vals[pos * 8..(pos + 1) * 8].iter().map(|v| v * v).sum();
+            assert!((o_sq - r_sq).abs() < 1e-4, "RoPE must preserve L2 norm at pos {pos}");
+        }
+        let pos0 = &rot_vals[0..8];
+        let pos3 = &rot_vals[24..32];
+        let diff: f32 = pos0.iter().zip(pos3.iter()).map(|(a, b)| (a - b).abs()).sum();
+        assert!(diff > 0.5, "RoPE must differentiate token positions (diff={diff})");
     }
 }
