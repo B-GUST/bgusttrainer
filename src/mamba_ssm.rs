@@ -20,6 +20,9 @@ use burn::prelude::*;
 use burn::tensor::activation::{silu, softplus};
 use std::path::Path;
 
+/// Named F32 tensor `(name, shape, row_major_values)` extracted from a Burn layer.
+pub type ExtractedTensorF32 = (String, Vec<u64>, Vec<f32>);
+
 const RMS_NORM_EPS: f32 = 1e-5;
 
 // ==========================================
@@ -274,6 +277,27 @@ impl<B: Backend> MambaS6Layer<B> {
         }
         acc + bias
     }
+
+    /// Extract all `.bssm` v1 tensors for this single layer (transposing Burn
+    /// `Linear` `[in, out]` weights to row-major `[out, in]`) so streaming
+    /// exporters and [`MambaS6Lm::export_to_bssm`] share one contract.
+    pub fn extract_bssm_tensors(&self, layer_idx: usize) -> Result<Vec<ExtractedTensorF32>> {
+        let p = format!("backbone.layers.{layer_idx}");
+        let mut out = Vec::with_capacity(10);
+        push_f32_1d(&mut out, &format!("{p}.norm.weight"), self.norm.weight.val())?;
+        push_f32_2d(&mut out, &format!("{p}.mixer.in_proj.weight"), self.in_proj.weight.val(), true)?;
+        push_f32_2d(&mut out, &format!("{p}.mixer.conv1d.weight"), self.conv1d_weight.val(), false)?;
+        push_f32_1d(&mut out, &format!("{p}.mixer.conv1d.bias"), self.conv1d_bias.val())?;
+        push_f32_2d(&mut out, &format!("{p}.mixer.x_proj.weight"), self.x_proj.weight.val(), true)?;
+        push_f32_2d(&mut out, &format!("{p}.mixer.dt_proj.weight"), self.dt_proj.weight.val(), true)?;
+        if let Some(bias) = &self.dt_proj.bias {
+            push_f32_1d(&mut out, &format!("{p}.mixer.dt_proj.bias"), bias.val())?;
+        }
+        push_f32_2d(&mut out, &format!("{p}.mixer.A_log"), self.a_log.val(), false)?;
+        push_f32_1d(&mut out, &format!("{p}.mixer.D"), self.d_skip.val())?;
+        push_f32_2d(&mut out, &format!("{p}.mixer.out_proj.weight"), self.out_proj.weight.val(), true)?;
+        Ok(out)
+    }
 }
 
 // ==========================================
@@ -336,16 +360,24 @@ impl<B: Backend> MambaS6Lm<B> {
         })
     }
 
-    /// Forward pass returning `(logits, per_layer_hidden_states)` for
-    /// progressive hidden-state + KL distillation.
-    pub fn forward_with_hiddens(&self, input_ids: Tensor<B, 2, Int>) -> (Tensor<B, 3>, Vec<Tensor<B, 3>>) {
+    /// Forward pass returning only per-layer hidden states (skipping `lm_head`
+    /// to avoid allocating `[B, T, vocab_size]` logits during Stage 1 MSE).
+    pub fn forward_hiddens_only(&self, input_ids: Tensor<B, 2, Int>) -> Vec<Tensor<B, 3>> {
         let mut h = self.embeddings.forward(input_ids);
         let mut hiddens = Vec::with_capacity(self.layers.len());
         for layer in &self.layers {
             h = layer.forward(h);
             hiddens.push(h.clone());
         }
-        let normed = self.norm_f.forward(h);
+        hiddens
+    }
+
+    /// Forward pass returning `(logits, per_layer_hidden_states)` for
+    /// progressive hidden-state + KL distillation.
+    pub fn forward_with_hiddens(&self, input_ids: Tensor<B, 2, Int>) -> (Tensor<B, 3>, Vec<Tensor<B, 3>>) {
+        let hiddens = self.forward_hiddens_only(input_ids);
+        let last = hiddens.last().expect("model has >= 1 layer").clone();
+        let normed = self.norm_f.forward(last);
         let logits = match &self.lm_head {
             Some(head) => head.forward(normed),
             None => {
@@ -403,53 +435,9 @@ impl<B: Backend> MambaS6Lm<B> {
         }
 
         for (i, layer) in self.layers.iter().enumerate() {
-            let p = format!("backbone.layers.{i}");
-            push_tensor_1d(&mut owned, &format!("{p}.norm.weight"), layer.norm.weight.val())?;
-            push_tensor_2d(
-                &mut owned,
-                &format!("{p}.mixer.in_proj.weight"),
-                layer.in_proj.weight.val(),
-                true,
-            )?;
-            push_tensor_2d(
-                &mut owned,
-                &format!("{p}.mixer.conv1d.weight"),
-                layer.conv1d_weight.val(),
-                false,
-            )?;
-            push_tensor_1d(
-                &mut owned,
-                &format!("{p}.mixer.conv1d.bias"),
-                layer.conv1d_bias.val(),
-            )?;
-            push_tensor_2d(
-                &mut owned,
-                &format!("{p}.mixer.x_proj.weight"),
-                layer.x_proj.weight.val(),
-                true,
-            )?;
-            push_tensor_2d(
-                &mut owned,
-                &format!("{p}.mixer.dt_proj.weight"),
-                layer.dt_proj.weight.val(),
-                true,
-            )?;
-            if let Some(bias) = &layer.dt_proj.bias {
-                push_tensor_1d(&mut owned, &format!("{p}.mixer.dt_proj.bias"), bias.val())?;
+            for (name, shape, vals) in layer.extract_bssm_tensors(i)? {
+                owned.push((name, shape, floats_to_le_bytes(&vals)));
             }
-            push_tensor_2d(
-                &mut owned,
-                &format!("{p}.mixer.A_log"),
-                layer.a_log.val(),
-                false,
-            )?;
-            push_tensor_1d(&mut owned, &format!("{p}.mixer.D"), layer.d_skip.val())?;
-            push_tensor_2d(
-                &mut owned,
-                &format!("{p}.mixer.out_proj.weight"),
-                layer.out_proj.weight.val(),
-                true,
-            )?;
         }
 
         let inputs: Vec<TensorInput<'_>> = owned
@@ -474,8 +462,8 @@ fn floats_to_le_bytes(vals: &[f32]) -> Vec<u8> {
     out
 }
 
-fn push_tensor_1d<B: Backend>(
-    owned: &mut Vec<(String, Vec<u64>, Vec<u8>)>,
+fn push_f32_1d<B: Backend>(
+    out: &mut Vec<ExtractedTensorF32>,
     name: &str,
     tensor: Tensor<B, 1>,
 ) -> Result<()> {
@@ -483,13 +471,14 @@ fn push_tensor_1d<B: Backend>(
     let data = tensor.into_data();
     let vals = data
         .as_slice::<f32>()
-        .map_err(|e| anyhow!("failed to read 1D f32 tensor '{name}': {e:?}"))?;
-    owned.push((name.to_string(), vec![n as u64], floats_to_le_bytes(vals)));
+        .map_err(|e| anyhow!("failed to read 1D f32 tensor '{name}': {e:?}"))?
+        .to_vec();
+    out.push((name.to_string(), vec![n as u64], vals));
     Ok(())
 }
 
-fn push_tensor_2d<B: Backend>(
-    owned: &mut Vec<(String, Vec<u64>, Vec<u8>)>,
+fn push_f32_2d<B: Backend>(
+    out: &mut Vec<ExtractedTensorF32>,
     name: &str,
     tensor: Tensor<B, 2>,
     transpose: bool,
@@ -499,12 +488,34 @@ fn push_tensor_2d<B: Backend>(
     let data = t.into_data();
     let vals = data
         .as_slice::<f32>()
-        .map_err(|e| anyhow!("failed to read 2D f32 tensor '{name}': {e:?}"))?;
-    owned.push((
-        name.to_string(),
-        vec![r as u64, c as u64],
-        floats_to_le_bytes(vals),
-    ));
+        .map_err(|e| anyhow!("failed to read 2D f32 tensor '{name}': {e:?}"))?
+        .to_vec();
+    out.push((name.to_string(), vec![r as u64, c as u64], vals));
+    Ok(())
+}
+
+fn push_tensor_1d<B: Backend>(
+    owned: &mut Vec<(String, Vec<u64>, Vec<u8>)>,
+    name: &str,
+    tensor: Tensor<B, 1>,
+) -> Result<()> {
+    let mut tmp = Vec::with_capacity(1);
+    push_f32_1d(&mut tmp, name, tensor)?;
+    let (n, sh, vals) = tmp.pop().unwrap();
+    owned.push((n, sh, floats_to_le_bytes(&vals)));
+    Ok(())
+}
+
+fn push_tensor_2d<B: Backend>(
+    owned: &mut Vec<(String, Vec<u64>, Vec<u8>)>,
+    name: &str,
+    tensor: Tensor<B, 2>,
+    transpose: bool,
+) -> Result<()> {
+    let mut tmp = Vec::with_capacity(1);
+    push_f32_2d(&mut tmp, name, tensor, transpose)?;
+    let (n, sh, vals) = tmp.pop().unwrap();
+    owned.push((n, sh, floats_to_le_bytes(&vals)));
     Ok(())
 }
 

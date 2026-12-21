@@ -71,19 +71,20 @@ struct Cli {
     #[arg(long, default_value_t = 10)]
     stage2_steps: usize,
 
-    /// Learning rate for AdamW.
-    #[arg(long, default_value_t = 1.5e-2)]
-    lr: f64,
+    /// Learning rate for AdamW (defaults to `3e-4` for HF models and `1.5e-2` for `--demo`).
+    #[arg(long)]
+    lr: Option<f64>,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let lr = cli.lr.unwrap_or(if cli.demo { 1.5e-2 } else { 3.0e-4 });
     let d_cfg = DistillConfig {
         temperature: 2.0,
         stage1_hidden_steps: cli.stage1_steps,
         stage2_kl_steps: cli.stage2_steps,
         alpha_kl: 0.7,
-        lr: cli.lr,
+        lr,
     };
     let target_quant: DType = cli.quant.into();
     let t0 = Instant::now();
@@ -174,8 +175,11 @@ fn main() -> Result<()> {
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
-            "mode": "hf_migration",
+            "mode": "hf_layerwise_streaming",
             "elapsed_secs": t0.elapsed().as_secs_f64(),
+            "lr": lr,
+            "peak_rss_mib": read_proc_status_mib("VmHWM:"),
+            "anon_rss_mib": read_proc_status_mib("RssAnon:"),
             "hf_dir": hf_dir,
             "out": cli.out,
             "quant": target_quant,
@@ -183,4 +187,15 @@ fn main() -> Result<()> {
         }))?
     );
     Ok(())
+}
+
+fn read_proc_status_mib(prefix: &str) -> Option<f64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            let kb: f64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some((kb / 1024.0 * 100.0).round() / 100.0);
+        }
+    }
+    None
 }
