@@ -1,6 +1,7 @@
 pub mod burn_adapter;
 pub mod burn_unified;
 pub mod lego;
+pub mod mamba_ssm;
 pub mod mlflow;
 pub mod model;
 pub mod paged_optimizer;
