@@ -301,7 +301,7 @@ impl<B: Backend> MambaS6Lm<B> {
         ensure!(cfg.d_conv >= 2, "d_conv must be >= 2");
         if cfg.reversible {
             ensure!(
-                cfg.d_model % 2 == 0,
+                cfg.d_model.is_multiple_of(2),
                 "reversible Mamba requires even d_model"
             );
         }
@@ -336,21 +336,29 @@ impl<B: Backend> MambaS6Lm<B> {
         })
     }
 
-    /// Forward pass producing logits `[batch, seq_len, vocab_size]`.
-    pub fn forward(&self, input_ids: Tensor<B, 2, Int>) -> Tensor<B, 3> {
+    /// Forward pass returning `(logits, per_layer_hidden_states)` for
+    /// progressive hidden-state + KL distillation.
+    pub fn forward_with_hiddens(&self, input_ids: Tensor<B, 2, Int>) -> (Tensor<B, 3>, Vec<Tensor<B, 3>>) {
         let mut h = self.embeddings.forward(input_ids);
+        let mut hiddens = Vec::with_capacity(self.layers.len());
         for layer in &self.layers {
             h = layer.forward(h);
+            hiddens.push(h.clone());
         }
         let normed = self.norm_f.forward(h);
-        match &self.lm_head {
+        let logits = match &self.lm_head {
             Some(head) => head.forward(normed),
             None => {
-                // Tied embeddings: normed [B, T, D] @ emb^T [D, V] -> [B, T, V]
                 let emb_t = self.embeddings.weight.val().transpose().unsqueeze::<3>();
                 normed.matmul(emb_t)
             }
-        }
+        };
+        (logits, hiddens)
+    }
+
+    /// Forward pass producing logits `[batch, seq_len, vocab_size]`.
+    pub fn forward(&self, input_ids: Tensor<B, 2, Int>) -> Tensor<B, 3> {
+        self.forward_with_hiddens(input_ids).0
     }
 
     /// Export all trained Burn weights directly to a 4096-byte page-aligned
