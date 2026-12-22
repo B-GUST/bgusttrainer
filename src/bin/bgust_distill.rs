@@ -1,9 +1,11 @@
 use anyhow::{anyhow, Result};
 use bgustrainer::distill::{
-    distill_transformer_to_mamba, migrate_hf_transformer_to_bssm, DistillConfig, LlamaTeacher,
-    LlamaTeacherConfig,
+    distill_transformer_to_mamba, migrate_hf_transformer_to_bssm, DistillConfig, DistillReport,
+    LlamaTeacher, LlamaTeacherConfig,
 };
 use bgustrainer::mamba_ssm::SsmLmConfig;
+use bgustrainer::mlflow::MlflowClient;
+use bgustrainer::s3::upload_artifact_to_s3;
 use bgustssm::{quantize_bssm_file, BssmFile, DType, MambaModel};
 use burn::backend::wgpu::{Wgpu, WgpuDevice};
 use clap::{Parser, ValueEnum};
@@ -106,6 +108,26 @@ struct Cli {
     /// Optional learning rate for Stage 2 AdamW (defaults to `3e-4` for HF models).
     #[arg(long)]
     stage2_lr: Option<f64>,
+
+    /// Optional MinIO/S3 bucket to upload the generated `.bssm` artifact (e.g. `bgust-models`).
+    #[arg(long)]
+    minio_bucket: Option<String>,
+
+    /// Optional MinIO/S3 object key (defaults to `bssm/<output-filename>`).
+    #[arg(long)]
+    minio_key: Option<String>,
+
+    /// Optional MinIO/S3 endpoint URL (defaults to `MINIO_ENDPOINT` / `http://localhost:9000`).
+    #[arg(long)]
+    minio_endpoint: Option<String>,
+
+    /// Optional MLflow tracking server URL (e.g. `http://127.0.0.1:5000`) to version parameters, metrics, and S3 lineage.
+    #[arg(long)]
+    mlflow_url: Option<String>,
+
+    /// MLflow experiment ID when `--mlflow-url` is provided.
+    #[arg(long, default_value = "0")]
+    mlflow_experiment: String,
 }
 
 /// Built-in diverse multi-domain calibration corpus (English technical/prose,
@@ -262,6 +284,7 @@ fn main() -> Result<()> {
 
     let hf_dir = cli
         .hf_dir
+        .as_deref()
         .ok_or_else(|| anyhow!("specify either --hf-dir <DIR> or --demo"))?;
 
     let tok_path = hf_dir.join("tokenizer.json");
@@ -280,7 +303,7 @@ fn main() -> Result<()> {
     );
 
     let report = migrate_hf_transformer_to_bssm(
-        &hf_dir,
+        hf_dir,
         &cli.out,
         &seqs,
         cli.d_state,
@@ -289,23 +312,156 @@ fn main() -> Result<()> {
         &d_cfg,
     )?;
 
+    let elapsed_secs = t0.elapsed().as_secs_f64();
+    let peak_rss_mib = read_proc_status_mib("VmHWM:");
+    let anon_rss_mib = read_proc_status_mib("RssAnon:");
+    let output_bytes = std::fs::metadata(&cli.out).map(|m| m.len()).unwrap_or(0);
+
+    let (minio_uri, mlflow_run_id) = publish_artifacts_and_lineage(
+        &cli,
+        hf_dir,
+        target_quant,
+        lr,
+        n_seqs,
+        actual_seq_len,
+        elapsed_secs,
+        peak_rss_mib,
+        anon_rss_mib,
+        output_bytes,
+        &report,
+    )?;
+
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
             "mode": "hf_layerwise_streaming",
-            "elapsed_secs": t0.elapsed().as_secs_f64(),
+            "elapsed_secs": elapsed_secs,
             "lr": lr,
             "calibration_sequences": n_seqs,
             "calibration_seq_len": actual_seq_len,
-            "peak_rss_mib": read_proc_status_mib("VmHWM:"),
-            "anon_rss_mib": read_proc_status_mib("RssAnon:"),
+            "peak_rss_mib": peak_rss_mib,
+            "anon_rss_mib": anon_rss_mib,
+            "output_bytes": output_bytes,
             "hf_dir": hf_dir,
             "out": cli.out,
             "quant": target_quant,
+            "minio_uri": minio_uri,
+            "mlflow_run_id": mlflow_run_id,
             "distill_report": report,
         }))?
     );
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_artifacts_and_lineage(
+    cli: &Cli,
+    hf_dir: &std::path::Path,
+    target_quant: DType,
+    lr: f64,
+    n_seqs: usize,
+    actual_seq_len: usize,
+    elapsed_secs: f64,
+    peak_rss_mib: Option<f64>,
+    anon_rss_mib: Option<f64>,
+    output_bytes: u64,
+    report: &DistillReport,
+) -> Result<(Option<String>, Option<String>)> {
+    if cli.minio_bucket.is_none() && cli.mlflow_url.is_none() {
+        return Ok((None, None));
+    }
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async {
+        let minio_uri = if let Some(bucket) = &cli.minio_bucket {
+            let endpoint = cli
+                .minio_endpoint
+                .clone()
+                .unwrap_or_else(|| bgust_common::config::minio_endpoint().to_string());
+            let file_name = cli
+                .out
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("model.bssm");
+            let key = cli
+                .minio_key
+                .clone()
+                .unwrap_or_else(|| format!("bssm/{file_name}"));
+            upload_artifact_to_s3(
+                bucket,
+                &key,
+                cli.out.to_string_lossy().as_ref(),
+                &endpoint,
+            )
+            .await?;
+            Some(format!("s3://{bucket}/{key}"))
+        } else {
+            None
+        };
+
+        let mlflow_run_id = if let Some(url) = &cli.mlflow_url {
+            let mlflow = MlflowClient::new(url)?;
+            let run_id = mlflow.create_run(&cli.mlflow_experiment).await?;
+            mlflow.set_tag(&run_id, "pipeline", "layerwise_true_mohawk").await?;
+            mlflow
+                .set_tag(&run_id, "teacher_dir", &hf_dir.display().to_string())
+                .await?;
+            mlflow
+                .set_tag(&run_id, "bssm_local_path", &cli.out.display().to_string())
+                .await?;
+            if let Some(uri) = &minio_uri {
+                mlflow.set_tag(&run_id, "bssm_s3_uri", uri).await?;
+            }
+
+            let params = [
+                ("quant", format!("{target_quant:?}")),
+                ("d_state", cli.d_state.to_string()),
+                ("reversible", cli.reversible.to_string()),
+                ("stage1_steps", cli.stage1_steps.to_string()),
+                ("stage2_steps", cli.stage2_steps.to_string()),
+                ("stage2_layers", cli.stage2_layers.to_string()),
+                ("topk", cli.topk.to_string()),
+                ("alpha_kl", cli.alpha_kl.to_string()),
+                ("lr", lr.to_string()),
+                ("calibration_sequences", n_seqs.to_string()),
+                ("calibration_seq_len", actual_seq_len.to_string()),
+            ];
+            for (k, v) in params {
+                mlflow.log_parameter(&run_id, k, &v).await?;
+            }
+
+            let metrics = [
+                ("stage1_mse_start", report.stage1_mse_start as f64),
+                ("stage1_mse_end", report.stage1_mse_end as f64),
+                ("stage1_cos_sim_start", report.stage1_cos_sim_start as f64),
+                ("stage1_cos_sim_end", report.stage1_cos_sim_end as f64),
+                ("stage2_loss_start", report.stage2_loss_start as f64),
+                ("stage2_loss_end", report.stage2_loss_end as f64),
+                ("kl_start", report.kl_start as f64),
+                ("kl_end", report.kl_end as f64),
+                ("teacher_top1_agreement", report.teacher_top1_agreement as f64),
+                ("teacher_top5_agreement", report.teacher_top5_agreement as f64),
+                ("elapsed_secs", elapsed_secs),
+                ("output_bytes", output_bytes as f64),
+            ];
+            for (k, v) in metrics {
+                if v.is_finite() {
+                    mlflow.log_metric(&run_id, k, v, 1).await?;
+                }
+            }
+            if let Some(v) = peak_rss_mib {
+                mlflow.log_metric(&run_id, "peak_rss_mib", v, 1).await?;
+            }
+            if let Some(v) = anon_rss_mib {
+                mlflow.log_metric(&run_id, "anon_rss_mib", v, 1).await?;
+            }
+            eprintln!("📊 [MLFLOW] Logged True MOHAWK run_id={run_id} at {url}");
+            Some(run_id)
+        } else {
+            None
+        };
+
+        Ok((minio_uri, mlflow_run_id))
+    })
 }
 
 fn read_proc_status_mib(prefix: &str) -> Option<f64> {
