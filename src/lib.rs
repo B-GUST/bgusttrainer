@@ -9,3 +9,4 @@ pub mod paged_optimizer;
 pub mod qlora_manual_autograd;
 pub mod s3;
 pub mod security;
+pub mod surreal_mlops;

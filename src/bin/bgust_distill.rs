@@ -6,6 +6,9 @@ use bgustrainer::distill::{
 use bgustrainer::mamba_ssm::SsmLmConfig;
 use bgustrainer::mlflow::MlflowClient;
 use bgustrainer::s3::upload_artifact_to_s3;
+use bgustrainer::surreal_mlops::{
+    git_sha_from_env, sha256_hex, DistillRunInput, SurrealMlopsClient,
+};
 use bgustssm::{quantize_bssm_file, BssmFile, DType, MambaModel};
 use burn::backend::wgpu::{Wgpu, WgpuDevice};
 use clap::{Parser, ValueEnum};
@@ -128,6 +131,14 @@ struct Cli {
     /// MLflow experiment ID when `--mlflow-url` is provided.
     #[arg(long, default_value = "0")]
     mlflow_experiment: String,
+
+    /// Optional SurrealDB MLOps tracker URL (e.g. `http://127.0.0.1:8000`) to persist run, metric, and model-version lineage.
+    #[arg(long)]
+    surrealdb_url: Option<String>,
+
+    /// SurrealDB MLOps experiment name used when `--surrealdb-url` is provided.
+    #[arg(long, default_value = "mohawk-distill")]
+    experiment: String,
 }
 
 /// Built-in diverse multi-domain calibration corpus (English technical/prose,
@@ -162,15 +173,7 @@ fn build_calibration_sequences(
     let target_len = seq_len.max(4);
     let max_n = max_seqs.max(1);
 
-    let combined_text: String = if let Some(path) = calibration_file {
-        std::fs::read_to_string(path)
-            .map_err(|e| anyhow!("failed to read calibration file {}: {e}", path.display()))?
-    } else if let Some(txt) = calibration_text {
-        txt.to_string()
-    } else {
-        // Join with single space (not "\n\n") so newline tokens do not dominate target CE/KL
-        DEFAULT_CALIBRATION_CORPUS.join(" ")
-    };
+    let combined_text = calibration_corpus_text(calibration_file, calibration_text)?;
 
     let all_ids: Vec<i32> = if tok_path.is_file() {
         let tok = Tokenizer::from_file(tok_path)
@@ -204,6 +207,22 @@ fn build_calibration_sequences(
         seqs.push(all_ids[..target_len].to_vec());
     }
     Ok(seqs)
+}
+
+/// Combined calibration text used for tokenization and `corpus_sha256` lineage
+/// (single-space join keeps newline tokens from dominating CE/KL).
+fn calibration_corpus_text(
+    calibration_file: Option<&std::path::Path>,
+    calibration_text: Option<&str>,
+) -> Result<String> {
+    if let Some(path) = calibration_file {
+        std::fs::read_to_string(path)
+            .map_err(|e| anyhow!("failed to read calibration file {}: {e}", path.display()))
+    } else if let Some(txt) = calibration_text {
+        Ok(txt.to_string())
+    } else {
+        Ok(DEFAULT_CALIBRATION_CORPUS.join(" "))
+    }
 }
 
 fn main() -> Result<()> {
@@ -268,13 +287,36 @@ fn main() -> Result<()> {
         let mut engine = MambaModel::from_bssm(bssm)?;
         let _ = engine.forward_token(1)?;
 
+        let elapsed_secs = t0.elapsed().as_secs_f64();
+        let peak_rss_mib = read_proc_status_mib("VmHWM:");
+        let anon_rss_mib = read_proc_status_mib("RssAnon:");
+        let output_bytes = std::fs::metadata(&cli.out).map(|m| m.len()).unwrap_or(0);
+        let demo_corpus_sha = sha256_hex(b"demo_synthetic_batches");
+        let (minio_uri, mlflow_run_id, surreal_run_id) = publish_artifacts_and_lineage(
+            &cli,
+            std::path::Path::new("demo://synthetic-llama"),
+            target_quant,
+            lr,
+            batches.len(),
+            batches[0].len(),
+            elapsed_secs,
+            peak_rss_mib,
+            anon_rss_mib,
+            output_bytes,
+            &demo_corpus_sha,
+            &report,
+        )?;
+
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "mode": "demo",
-                "elapsed_secs": t0.elapsed().as_secs_f64(),
+                "elapsed_secs": elapsed_secs,
                 "out": cli.out,
                 "quant": target_quant,
+                "minio_uri": minio_uri,
+                "mlflow_run_id": mlflow_run_id,
+                "surreal_run_id": surreal_run_id,
                 "o1_state_arena_bytes": engine.arena().memory_bytes(),
                 "distill_report": report,
             }))?
@@ -297,6 +339,9 @@ fn main() -> Result<()> {
     )?;
     let n_seqs = seqs.len();
     let actual_seq_len = seqs[0].len();
+    let corpus_text =
+        calibration_corpus_text(cli.calibration_file.as_deref(), cli.calibration_text.as_deref())?;
+    let corpus_sha256 = sha256_hex(corpus_text.as_bytes());
     eprintln!(
         "[bgust-distill] calibration: {n_seqs} sequences x {actual_seq_len} tokens (mini_batch={}, stage1={}, stage2={}, stage2_layers={}, topk={})",
         cli.mini_batch_size, cli.stage1_steps, cli.stage2_steps, cli.stage2_layers, cli.topk
@@ -317,7 +362,7 @@ fn main() -> Result<()> {
     let anon_rss_mib = read_proc_status_mib("RssAnon:");
     let output_bytes = std::fs::metadata(&cli.out).map(|m| m.len()).unwrap_or(0);
 
-    let (minio_uri, mlflow_run_id) = publish_artifacts_and_lineage(
+    let (minio_uri, mlflow_run_id, surreal_run_id) = publish_artifacts_and_lineage(
         &cli,
         hf_dir,
         target_quant,
@@ -328,6 +373,7 @@ fn main() -> Result<()> {
         peak_rss_mib,
         anon_rss_mib,
         output_bytes,
+        &corpus_sha256,
         &report,
     )?;
 
@@ -347,6 +393,7 @@ fn main() -> Result<()> {
             "quant": target_quant,
             "minio_uri": minio_uri,
             "mlflow_run_id": mlflow_run_id,
+            "surreal_run_id": surreal_run_id,
             "distill_report": report,
         }))?
     );
@@ -365,11 +412,39 @@ fn publish_artifacts_and_lineage(
     peak_rss_mib: Option<f64>,
     anon_rss_mib: Option<f64>,
     output_bytes: u64,
+    corpus_sha256: &str,
     report: &DistillReport,
-) -> Result<(Option<String>, Option<String>)> {
-    if cli.minio_bucket.is_none() && cli.mlflow_url.is_none() {
-        return Ok((None, None));
+) -> Result<(Option<String>, Option<String>, Option<String>)> {
+    if cli.minio_bucket.is_none() && cli.mlflow_url.is_none() && cli.surrealdb_url.is_none() {
+        return Ok((None, None, None));
     }
+    let params = [
+        ("quant", format!("{target_quant:?}")),
+        ("d_state", cli.d_state.to_string()),
+        ("reversible", cli.reversible.to_string()),
+        ("stage1_steps", cli.stage1_steps.to_string()),
+        ("stage2_steps", cli.stage2_steps.to_string()),
+        ("stage2_layers", cli.stage2_layers.to_string()),
+        ("topk", cli.topk.to_string()),
+        ("alpha_kl", cli.alpha_kl.to_string()),
+        ("lr", lr.to_string()),
+        ("calibration_sequences", n_seqs.to_string()),
+        ("calibration_seq_len", actual_seq_len.to_string()),
+    ];
+    let metrics = [
+        ("stage1_mse_start", report.stage1_mse_start as f64),
+        ("stage1_mse_end", report.stage1_mse_end as f64),
+        ("stage1_cos_sim_start", report.stage1_cos_sim_start as f64),
+        ("stage1_cos_sim_end", report.stage1_cos_sim_end as f64),
+        ("stage2_loss_start", report.stage2_loss_start as f64),
+        ("stage2_loss_end", report.stage2_loss_end as f64),
+        ("kl_start", report.kl_start as f64),
+        ("kl_end", report.kl_end as f64),
+        ("teacher_top1_agreement", report.teacher_top1_agreement as f64),
+        ("teacher_top5_agreement", report.teacher_top5_agreement as f64),
+        ("elapsed_secs", elapsed_secs),
+        ("output_bytes", output_bytes as f64),
+    ];
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         let minio_uri = if let Some(bucket) = &cli.minio_bucket {
@@ -412,40 +487,13 @@ fn publish_artifacts_and_lineage(
                 mlflow.set_tag(&run_id, "bssm_s3_uri", uri).await?;
             }
 
-            let params = [
-                ("quant", format!("{target_quant:?}")),
-                ("d_state", cli.d_state.to_string()),
-                ("reversible", cli.reversible.to_string()),
-                ("stage1_steps", cli.stage1_steps.to_string()),
-                ("stage2_steps", cli.stage2_steps.to_string()),
-                ("stage2_layers", cli.stage2_layers.to_string()),
-                ("topk", cli.topk.to_string()),
-                ("alpha_kl", cli.alpha_kl.to_string()),
-                ("lr", lr.to_string()),
-                ("calibration_sequences", n_seqs.to_string()),
-                ("calibration_seq_len", actual_seq_len.to_string()),
-            ];
-            for (k, v) in params {
-                mlflow.log_parameter(&run_id, k, &v).await?;
+            for (k, v) in params.iter() {
+                mlflow.log_parameter(&run_id, k, v).await?;
             }
 
-            let metrics = [
-                ("stage1_mse_start", report.stage1_mse_start as f64),
-                ("stage1_mse_end", report.stage1_mse_end as f64),
-                ("stage1_cos_sim_start", report.stage1_cos_sim_start as f64),
-                ("stage1_cos_sim_end", report.stage1_cos_sim_end as f64),
-                ("stage2_loss_start", report.stage2_loss_start as f64),
-                ("stage2_loss_end", report.stage2_loss_end as f64),
-                ("kl_start", report.kl_start as f64),
-                ("kl_end", report.kl_end as f64),
-                ("teacher_top1_agreement", report.teacher_top1_agreement as f64),
-                ("teacher_top5_agreement", report.teacher_top5_agreement as f64),
-                ("elapsed_secs", elapsed_secs),
-                ("output_bytes", output_bytes as f64),
-            ];
-            for (k, v) in metrics {
+            for (k, v) in metrics.iter() {
                 if v.is_finite() {
-                    mlflow.log_metric(&run_id, k, v, 1).await?;
+                    mlflow.log_metric(&run_id, k, *v, 1).await?;
                 }
             }
             if let Some(v) = peak_rss_mib {
@@ -460,8 +508,101 @@ fn publish_artifacts_and_lineage(
             None
         };
 
-        Ok((minio_uri, mlflow_run_id))
+        let surreal_run_id = if let Some(url) = &cli.surrealdb_url {
+            let tracker = SurrealMlopsClient::new(url)?;
+            let mut summary_metrics: Vec<(String, f64)> =
+                metrics.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+            if let Some(v) = peak_rss_mib {
+                summary_metrics.push(("peak_rss_mib".to_string(), v));
+            }
+            if let Some(v) = anon_rss_mib {
+                summary_metrics.push(("anon_rss_mib".to_string(), v));
+            }
+            let input = DistillRunInput {
+                experiment: cli.experiment.clone(),
+                pipeline: "layerwise_true_mohawk".to_string(),
+                teacher_dir: hf_dir.display().to_string(),
+                bssm_local_path: cli.out.display().to_string(),
+                minio_uri: minio_uri.clone(),
+                quant: format!("{target_quant:?}"),
+                git_sha: git_sha_from_env(),
+                corpus_sha256: corpus_sha256.to_string(),
+                params: params.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                summary_metrics,
+                metric_step: 1,
+                model_name: cli
+                    .out
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("model")
+                    .to_string(),
+                artifact_path: cli.out.display().to_string(),
+                output_bytes,
+            };
+            let run_id = tracker.track_distill_run(&input).await?;
+            eprintln!("📊 [SURREALDB] Logged MLOps run_id={run_id} at {url}");
+            Some(run_id)
+        } else {
+            None
+        };
+
+        Ok((minio_uri, mlflow_run_id, surreal_run_id))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cli_surrealdb_flags_defaults_and_existing_flags_still_parse() {
+        let cli = Cli::try_parse_from([
+            "bgust-distill",
+            "--out",
+            "/tmp/model.bssm",
+            "--surrealdb-url",
+            "http://127.0.0.1:8000",
+        ])
+        .unwrap();
+        assert_eq!(cli.surrealdb_url.as_deref(), Some("http://127.0.0.1:8000"));
+        assert_eq!(cli.experiment, "mohawk-distill");
+
+        let cli = Cli::try_parse_from([
+            "bgust-distill",
+            "--out",
+            "/tmp/model.bssm",
+            "--minio-bucket",
+            "bgust-models",
+            "--mlflow-url",
+            "http://127.0.0.1:5000",
+            "--experiment",
+            "exp-1",
+        ])
+        .unwrap();
+        assert_eq!(cli.surrealdb_url, None);
+        assert_eq!(cli.experiment, "exp-1");
+        assert_eq!(cli.minio_bucket.as_deref(), Some("bgust-models"));
+        assert_eq!(cli.mlflow_url.as_deref(), Some("http://127.0.0.1:5000"));
+    }
+
+    #[test]
+    fn test_calibration_corpus_text_prefers_file_then_text_then_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("corpus.txt");
+        std::fs::write(&file, "file corpus").unwrap();
+        assert_eq!(
+            calibration_corpus_text(Some(file.as_path()), Some("ignored")).unwrap(),
+            "file corpus"
+        );
+        assert_eq!(
+            calibration_corpus_text(None, Some("inline corpus")).unwrap(),
+            "inline corpus"
+        );
+        assert_eq!(
+            calibration_corpus_text(None, None).unwrap(),
+            DEFAULT_CALIBRATION_CORPUS.join(" ")
+        );
+    }
 }
 
 fn read_proc_status_mib(prefix: &str) -> Option<f64> {
