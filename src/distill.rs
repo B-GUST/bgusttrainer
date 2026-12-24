@@ -25,12 +25,14 @@ use bgustssm::{
 use burn::backend::wgpu::WgpuDevice;
 use burn::backend::{Autodiff, Wgpu};
 use burn::grad_clipping::GradientClippingConfig;
-use burn::module::Param;
+use burn::module::{AutodiffModule, Param};
 use burn::nn::loss::CrossEntropyLossConfig;
 use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig};
 use burn::optim::{AdamWConfig, GradientsParams, Optimizer};
 use burn::prelude::*;
+use burn::record::{BinBytesRecorder, FullPrecisionSettings, Recorder};
 use burn::tensor::activation::{log_softmax, silu, softmax};
+use burn::tensor::backend::SyncType;
 use memmap2::Mmap;
 use safetensors::{Dtype as StDtype, SafeTensors};
 use serde::{Deserialize, Serialize};
@@ -41,6 +43,14 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
 
 type TrainBackend = Autodiff<Wgpu>;
+
+/// Flush queued Wgpu compute passes, wait for GPU completion, and execute
+/// deferred Vulkan buffer deallocations (`buffer.destroy()`) so VRAM never
+/// spills unboundedly into host `shmem-rss` across steps/layers.
+#[inline]
+fn sync_gpu_wait(device: &WgpuDevice) {
+    <Wgpu as Backend>::sync(device, SyncType::Wait);
+}
 
 // ==========================================
 // 1. Transformer Teacher (Llama / SmolLM2 / Qwen2.5 compatible)
@@ -983,11 +993,20 @@ fn seed_student_layer_from_raw(
     let head_dim = t_cfg.head_dim();
     let kv_rep = (t_cfg.n_heads / t_cfg.n_kv_heads).max(1);
 
-    // raw.v_proj has HF shape [kv_dim, d_model]; Burn Linear expects [d_model, 2*d_inner].
-    // Expand GQA KV heads across the full `d_model` x-branch while keeping full-variance
-    // Kaiming init on the `z_branch` gate (avoiding silu(z) ~ 0 vanishing gradients!).
+    // raw.v_proj has HF shape [kv_dim, d_model]; raw.q_proj has [q_dim, d_model].
+    // Burn Linear `in_proj` expects [d_model, 2*d_inner] = [x_branch(d_inner) | z_branch(d_inner)].
+    //
+    // Antisymmetric SiLU-identity transfer (d_inner = 2 * d_model):
+    //   x_branch[0..d_model]        = +V  (GQA-expanded)
+    //   x_branch[d_model..2*d_model]= -V  => SiLU(+v) - SiLU(-v) == v exactly!
+    //   z_branch[0..d_model]        = +Q  (data-dependent active gate, MambaInLlama)
+    //   z_branch[d_model..2*d_model]= +Q
+    //   out_proj[0..d_model]        = +0.25 * O
+    //   out_proj[d_model..2*d_model]= -0.25 * O
+    // Zero random Kaiming noise in the expanded half and full O(1) gradient flow from step 0.
     let kv_dim = raw.v_proj_shape[0];
-    let (_, _, mut in_vals) = read_f32_vec_2d(s_layer.in_proj.weight.val())?;
+    let q_dim = raw.q_proj_shape[0];
+    let mut in_vals = vec![0.0f32; d_model * (2 * d_inner)];
     for r in 0..d_model {
         for kv_h in 0..t_cfg.n_kv_heads {
             for g in 0..kv_rep {
@@ -995,10 +1014,21 @@ fn seed_student_layer_from_raw(
                 for d in 0..head_dim {
                     let src_c = kv_h * head_dim + d;
                     let dst_c = dst_head * head_dim + d;
-                    if src_c < kv_dim && dst_c < d_inner {
-                        in_vals[r * (2 * d_inner) + dst_c] = raw.v_proj[src_c * d_model + r] * 0.5;
+                    if src_c < kv_dim && dst_c < d_model {
+                        let v_val = raw.v_proj[src_c * d_model + r];
+                        in_vals[r * (2 * d_inner) + dst_c] = v_val;
+                        if dst_c + d_model < d_inner {
+                            in_vals[r * (2 * d_inner) + (dst_c + d_model)] = -v_val;
+                        }
                     }
                 }
+            }
+        }
+        for c in 0..q_dim.min(d_model) {
+            let q_val = raw.q_proj[c * d_model + r];
+            in_vals[r * (2 * d_inner) + d_inner + c] = q_val;
+            if c + d_model < d_inner {
+                in_vals[r * (2 * d_inner) + d_inner + c + d_model] = q_val;
             }
         }
     }
@@ -1009,15 +1039,18 @@ fn seed_student_layer_from_raw(
     );
 
     // raw.o_proj has HF shape [d_model, d_model]; Burn Linear expects [d_inner, d_model].
-    // Near-zero ReZero/MOHAWK residual scaling keeps every layer on the teacher's
-    // pretrained SwiGLU MLP manifold at step 0 while preserving non-zero gradients.
     let o_rows = raw.o_proj_shape[1];
     let o_cols = raw.o_proj_shape[0];
-    let (_, _, mut out_vals) = read_f32_vec_2d(s_layer.out_proj.weight.val())?;
-    let copy_rows = o_rows.min(d_inner);
+    let mut out_vals = vec![0.0f32; d_inner * d_model];
+    let copy_rows = o_rows.min(d_model);
+    let copy_cols = o_cols.min(d_model);
     for r in 0..copy_rows {
-        for c in 0..o_cols.min(d_model) {
-            out_vals[r * d_model + c] = raw.o_proj[c * o_rows + r] * 0.02;
+        for c in 0..copy_cols {
+            let o_val = raw.o_proj[c * o_rows + r] * 0.25;
+            out_vals[r * d_model + c] = o_val;
+            if r + d_model < d_inner {
+                out_vals[(r + d_model) * d_model + c] = -o_val;
+            }
         }
     }
     s_layer.out_proj.weight = Param::from_tensor(
@@ -1219,10 +1252,52 @@ fn cosine_lr(base_lr: f64, step: usize, total_steps: usize) -> f64 {
 /// Matches `RMSNorm(student)` against `RMSNorm(teacher)` token-by-token so
 /// Llama/SmolLM2/Qwen2 "massive activations" on token 0 (~500x spikes) never
 /// drown out gradients for content tokens, plus a gentle log-RMS magnitude term.
-fn layer_alignment_loss<B: Backend>(
+/// Residual-free MOHAWK Stage 1 training loss: aligns BOTH the pure mixer delta
+/// (`s_out - s_in` vs `t_target - t_in`) normalized by teacher attention-delta
+/// energy AND the total post-attention hidden state (`s_out` vs `t_target`).
+/// Performs zero GPU->CPU readbacks during training steps.
+fn delta_alignment_loss<B: Backend>(
+    s_in: Tensor<B, 3>,
+    s_out: Tensor<B, 3>,
+    t_in: Tensor<B, 3>,
+    t_target: Tensor<B, 3>,
+) -> Tensor<B, 1> {
+    let total_loss = layer_alignment_loss_tensor(s_out.clone(), t_target.clone());
+
+    let s_delta = s_out.clone() - s_in;
+    let t_delta = t_target.clone() - t_in;
+
+    // Normalize error by batch-mean teacher attention-delta energy (immune to
+    // single-token near-zero-delta division spikes while preventing deep residual
+    // streams from hiding mixer errors behind the identity skip).
+    let mean_delta_energy = t_delta.clone().powf_scalar(2.0).mean().add_scalar(1e-2);
+    let err_sq_mean = (s_out - t_target).powf_scalar(2.0).mean();
+    let rel_delta_mse = err_sq_mean.div(mean_delta_energy);
+
+    let s_d_rms = s_delta
+        .clone()
+        .powf_scalar(2.0)
+        .mean_dim(2)
+        .add_scalar(1e-5)
+        .sqrt();
+    let t_d_rms = t_delta
+        .clone()
+        .powf_scalar(2.0)
+        .mean_dim(2)
+        .add_scalar(1e-5)
+        .sqrt();
+    let delta_cos = (s_delta.div(s_d_rms) * t_delta.div(t_d_rms))
+        .mean_dim(2)
+        .mean();
+    let delta_cos_loss = delta_cos.neg().add_scalar(1.0);
+
+    rel_delta_mse + delta_cos_loss.mul_scalar(0.5) + total_loss.mul_scalar(0.5)
+}
+
+fn layer_alignment_loss_tensor<B: Backend>(
     student: Tensor<B, 3>,
     teacher: Tensor<B, 3>,
-) -> (Tensor<B, 1>, f32, f32) {
+) -> Tensor<B, 1> {
     let s_rms = student
         .clone()
         .powf_scalar(2.0)
@@ -1240,14 +1315,33 @@ fn layer_alignment_loss<B: Backend>(
     let t_unit = teacher.div(t_rms.clone());
 
     // Per-token unit-RMS MSE in [0, 4]; equals 2 * (1 - cosine_similarity)
+    let unit_mse = (s_unit - t_unit).powf_scalar(2.0).mean();
+    let scale_loss = (s_rms.log() - t_rms.log()).powf_scalar(2.0).mean();
+    unit_mse + scale_loss.mul_scalar(0.1)
+}
+
+/// Evaluate unit-RMS MSE and cosine similarity strictly on the non-autodiff
+/// `Wgpu` backend so evaluation passes never allocate Autodiff graph nodes.
+fn eval_layer_alignment(student: Tensor<Wgpu, 3>, teacher: Tensor<Wgpu, 3>) -> (f32, f32) {
+    let s_rms = student
+        .clone()
+        .powf_scalar(2.0)
+        .mean_dim(2)
+        .add_scalar(1e-6)
+        .sqrt();
+    let t_rms = teacher
+        .clone()
+        .powf_scalar(2.0)
+        .mean_dim(2)
+        .add_scalar(1e-6)
+        .sqrt();
+
+    let s_unit = student.div(s_rms);
+    let t_unit = teacher.div(t_rms);
+
     let unit_mse = (s_unit.clone() - t_unit.clone()).powf_scalar(2.0).mean();
     let cos_sim = (s_unit * t_unit).mean_dim(2).mean();
-    let scale_loss = (s_rms.log() - t_rms.log()).powf_scalar(2.0).mean();
-
-    let loss = unit_mse.clone() + scale_loss.mul_scalar(0.1);
-    let unit_mse_val = scalar_f32(unit_mse);
-    let cos_sim_val = scalar_f32(cos_sim);
-    (loss, unit_mse_val, cos_sim_val)
+    (scalar_f32(unit_mse), scalar_f32(cos_sim))
 }
 
 /// Compute Top-1 and Top-5 argmax agreement between student and teacher logits
@@ -1519,6 +1613,32 @@ fn run_mohawk_stages(
     ))
 }
 
+/// CPU-resident SwiGLU MLP weights kept out of GPU VRAM during Stage 1 training
+/// and uploaded only when needed for inference propagation or Stage 2.
+struct RawMlpWeights {
+    post_attention_layernorm: Vec<f32>,
+    gate_proj: Vec<f32>,
+    gate_proj_shape: [usize; 2],
+    up_proj: Vec<f32>,
+    up_proj_shape: [usize; 2],
+    down_proj: Vec<f32>,
+    down_proj_shape: [usize; 2],
+}
+
+impl RawMlpWeights {
+    fn from_teacher(raw: &RawTeacherLayerWeights) -> Self {
+        Self {
+            post_attention_layernorm: raw.post_attention_layernorm.clone(),
+            gate_proj: raw.gate_proj.clone(),
+            gate_proj_shape: raw.gate_proj_shape,
+            up_proj: raw.up_proj.clone(),
+            up_proj_shape: raw.up_proj_shape,
+            down_proj: raw.down_proj.clone(),
+            down_proj_shape: raw.down_proj_shape,
+        }
+    }
+}
+
 /// Frozen pretrained SwiGLU MLP block preserved verbatim from the Transformer teacher
 /// (MOHAWK / MambaInLlama): passes exact gradients backward through the MLP into the
 /// trainable `MambaS6Layer` with zero MLP parameter gradients and zero AdamW overhead.
@@ -1532,8 +1652,9 @@ struct FrozenSwiGluMlp<B: Backend> {
 }
 
 impl<B: Backend> FrozenSwiGluMlp<B> {
-    fn from_raw(raw: &RawTeacherLayerWeights, eps: f32, device: &B::Device) -> Self {
-        let post_norm_w = Tensor::<B, 1>::from_floats(raw.post_attention_layernorm.as_slice(), device);
+    fn from_raw_mlp(raw: &RawMlpWeights, eps: f32, device: &B::Device) -> Self {
+        let post_norm_w =
+            Tensor::<B, 1>::from_floats(raw.post_attention_layernorm.as_slice(), device);
         let gate_w = Tensor::<B, 1>::from_floats(raw.gate_proj.as_slice(), device)
             .reshape(raw.gate_proj_shape)
             .transpose();
@@ -1562,6 +1683,18 @@ impl<B: Backend> FrozenSwiGluMlp<B> {
         let up = h_norm.matmul(self.up_w.clone().unsqueeze::<3>());
         let mlp = (gate * up).matmul(self.down_w.clone().unsqueeze::<3>());
         h + mlp
+    }
+}
+
+impl FrozenSwiGluMlp<TrainBackend> {
+    fn valid(&self) -> FrozenSwiGluMlp<Wgpu> {
+        FrozenSwiGluMlp {
+            post_norm_w: self.post_norm_w.clone().inner(),
+            gate_w: self.gate_w.clone().inner(),
+            up_w: self.up_w.clone().inner(),
+            down_w: self.down_w.clone().inner(),
+            eps: self.eps,
+        }
     }
 }
 
@@ -1773,11 +1906,11 @@ pub fn migrate_hf_transformer_to_bssm(
         let mut stage2_in_cache: Option<Vec<f32>> = None;
         let mut stage2_held_layers: Vec<(usize, MambaS6Layer<TrainBackend>)> =
             Vec::with_capacity(stage2_window);
-        let mut stage2_held_mlps: Vec<FrozenSwiGluMlp<TrainBackend>> =
-            Vec::with_capacity(stage2_window);
+        let mut stage2_held_raw_mlps: Vec<RawMlpWeights> = Vec::with_capacity(stage2_window);
 
         let gpu_res: Result<()> = (|| {
             let n_mbs = num_seqs.div_ceil(mini_bs);
+            let recorder = BinBytesRecorder::<FullPrecisionSettings>::new();
             for expected_idx in 0..n_layers {
                 let (layer_idx, raw_teacher) = rx_teacher
                     .recv()
@@ -1824,17 +1957,20 @@ pub fn migrate_hf_transformer_to_bssm(
                             out_all.extend_from_slice(&out_chunk);
                         }
                         drop(t_layer);
+                        sync_gpu_wait(&device);
                         (attn_all, out_all)
                     } else {
                         (Vec::new(), Vec::new())
                     };
 
-                // 3b. Preserve exact pretrained SwiGLU MLP (streamed directly to Q4_0 .bssm
-                //     and mounted frozen in GPU for student forward + Stage 2 backprop), then
-                //     GQA-seed the student Mamba mixer and immediately drop raw_teacher.
+                // 3b. Preserve exact pretrained SwiGLU MLP (streamed directly to Q4_0/Q8_0 .bssm
+                //     and kept in CPU RAM until after Stage 1 so it consumes 0 VRAM during training),
+                //     then GQA-seed the student Mamba mixer and immediately drop raw_teacher.
                 let mlp_export_batch = extract_raw_mlp_tensors(layer_idx, &raw_teacher);
-                let frozen_mlp =
-                    FrozenSwiGluMlp::<TrainBackend>::from_raw(&raw_teacher, t_cfg.rms_norm_eps, &device);
+                let needs_mlp_on_gpu = (layer_idx + 1 < n_layers
+                    && (distill_cfg.stage1_hidden_steps > 0 || distill_cfg.stage2_kl_steps > 0))
+                    || (stage2_window > 0 && layer_idx >= stage2_start_layer);
+                let raw_mlp = needs_mlp_on_gpu.then(|| RawMlpWeights::from_teacher(&raw_teacher));
                 let mut s_layer =
                     seed_student_layer_from_raw(&raw_teacher, &t_cfg, &student_cfg, &device)?;
                 drop(raw_teacher);
@@ -1845,39 +1981,59 @@ pub fn migrate_hf_transformer_to_bssm(
                     .map_err(|_| anyhow!("writer thread terminated early"))?;
 
                 // 3c. Stage 1 — Align Mamba mixer ONLY to Teacher Self-Attention (`h_teacher_after_attn`)
-                //     with outlier-immune RMS-normalized loss + cosine LR decay.
+                //     with delta-normalized MOHAWK loss + teacher-forced warmup -> student-input
+                //     exposure-bias alignment + cosine LR decay.
+                //     All evaluation forwards execute on non-autodiff `Wgpu` via `.valid()` and
+                //     best-layer checkpoints live in CPU RAM to prevent VRAM/shmem-rss spills.
                 let mut l_mse_start = 0.0f32;
                 let mut l_mse_end = 0.0f32;
                 let mut l_cos_start = 0.0f32;
                 let mut l_cos_end = 0.0f32;
                 if distill_cfg.stage1_hidden_steps > 0 {
                     let eval_b = mini_bs.min(num_seqs);
-                    let eval_in = Tensor::<TrainBackend, 1>::from_floats(
+                    let eval_in = Tensor::<Wgpu, 1>::from_floats(
                         &h_student_in[..eval_b * seq_stride],
                         &device,
                     )
                     .reshape([eval_b, eff_len, t_cfg.d_model]);
-                    let eval_tgt = Tensor::<TrainBackend, 1>::from_floats(
+                    let eval_tgt = Tensor::<Wgpu, 1>::from_floats(
                         &h_teacher_after_attn[..eval_b * seq_stride],
                         &device,
                     )
                     .reshape([eval_b, eff_len, t_cfg.d_model]);
-                    let (_, m0, c0) = layer_alignment_loss(s_layer.forward(eval_in.clone()), eval_tgt.clone());
+                    let (m0, c0) =
+                        eval_layer_alignment(s_layer.valid().forward(eval_in.clone()), eval_tgt.clone());
                     l_mse_start = m0;
                     l_cos_start = c0;
+                    sync_gpu_wait(&device);
 
                     let mut optim = AdamWConfig::new()
                         .with_weight_decay(1e-4)
                         .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
                         .init();
 
+                    let mut best_record_bytes: Vec<u8> = recorder
+                        .record(s_layer.valid().into_record(), ())
+                        .map_err(|e| anyhow!("failed to snapshot initial student layer: {e}"))?;
+                    let mut best_mse = l_mse_start;
+                    let mut best_cos = l_cos_start;
+                    let mut best_is_latest = true;
+                    let check_interval = (distill_cfg.stage1_hidden_steps / 4).max(4);
+                    let tf_cutoff = distill_cfg.stage1_hidden_steps / 2;
                     for step in 0..distill_cfg.stage1_hidden_steps {
                         let mb_idx = step % n_mbs;
                         let s0 = mb_idx * mini_bs;
                         let s1 = (s0 + mini_bs).min(num_seqs);
                         let cur_b = s1 - s0;
-                        let s_in_t = Tensor::<TrainBackend, 1>::from_floats(
-                            &h_student_in[s0 * seq_stride..s1 * seq_stride],
+                        let src_buf = if step < tf_cutoff {
+                            &h_teacher_in[s0 * seq_stride..s1 * seq_stride]
+                        } else {
+                            &h_student_in[s0 * seq_stride..s1 * seq_stride]
+                        };
+                        let s_in_t = Tensor::<TrainBackend, 1>::from_floats(src_buf, &device)
+                            .reshape([cur_b, eff_len, t_cfg.d_model]);
+                        let t_in_t = Tensor::<TrainBackend, 1>::from_floats(
+                            &h_teacher_in[s0 * seq_stride..s1 * seq_stride],
                             &device,
                         )
                         .reshape([cur_b, eff_len, t_cfg.d_model]);
@@ -1887,17 +2043,47 @@ pub fn migrate_hf_transformer_to_bssm(
                         )
                         .reshape([cur_b, eff_len, t_cfg.d_model]);
 
-                        let s_out = s_layer.forward(s_in_t);
-                        let (loss, _, _) = layer_alignment_loss(s_out, t_target);
+                        let s_out = s_layer.forward(s_in_t.clone());
+                        let loss = delta_alignment_loss(s_in_t, s_out, t_in_t, t_target);
                         let step_lr =
                             cosine_lr(distill_cfg.lr, step, distill_cfg.stage1_hidden_steps);
                         let grads = GradientsParams::from_grads(loss.backward(), &s_layer);
                         s_layer = optim.step(step_lr, s_layer, grads);
+                        best_is_latest = false;
+                        sync_gpu_wait(&device);
+
+                        if (step + 1) % check_interval == 0
+                            || step + 1 == distill_cfg.stage1_hidden_steps
+                        {
+                            let (m_cur, c_cur) = eval_layer_alignment(
+                                s_layer.valid().forward(eval_in.clone()),
+                                eval_tgt.clone(),
+                            );
+                            if m_cur.is_finite() && m_cur < best_mse {
+                                best_mse = m_cur;
+                                best_cos = c_cur;
+                                best_record_bytes = recorder
+                                    .record(s_layer.valid().into_record(), ())
+                                    .map_err(|e| anyhow!("failed to snapshot best student layer: {e}"))?;
+                                best_is_latest = true;
+                            }
+                            sync_gpu_wait(&device);
+                        }
                     }
 
-                    let (_, m1, c1) = layer_alignment_loss(s_layer.forward(eval_in), eval_tgt);
-                    l_mse_end = m1;
-                    l_cos_end = c1;
+                    drop(optim);
+                    drop(eval_in);
+                    drop(eval_tgt);
+                    if !best_is_latest {
+                        let best_rec = recorder
+                            .load(best_record_bytes, &device)
+                            .map_err(|e| anyhow!("failed to restore best student layer: {e}"))?;
+                        s_layer = s_layer.load_record(best_rec);
+                    }
+                    sync_gpu_wait(&device);
+
+                    l_mse_end = best_mse;
+                    l_cos_end = best_cos;
                     stage1_mse_start_sum += l_mse_start;
                     stage1_mse_end_sum += l_mse_end;
                     stage1_cos_start_sum += l_cos_start;
@@ -1905,20 +2091,27 @@ pub fn migrate_hf_transformer_to_bssm(
                 }
 
                 // Advance detached hidden states through Mamba mixer + preserved SwiGLU MLP
+                // strictly on non-autodiff `Wgpu` (ZERO Autodiff graph allocation).
                 if layer_idx + 1 < n_layers
                     && (distill_cfg.stage1_hidden_steps > 0 || distill_cfg.stage2_kl_steps > 0)
                 {
+                    let s_valid = s_layer.valid();
+                    let mlp_ref = raw_mlp
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("missing raw MLP weights for layer {layer_idx}"))?;
+                    let mlp_wgpu =
+                        FrozenSwiGluMlp::<Wgpu>::from_raw_mlp(mlp_ref, t_cfg.rms_norm_eps, &device);
                     let mut next_student = Vec::with_capacity(num_seqs * seq_stride);
                     for s0 in (0..num_seqs).step_by(mini_bs) {
                         let s1 = (s0 + mini_bs).min(num_seqs);
                         let cur_b = s1 - s0;
-                        let s_in_eval = Tensor::<TrainBackend, 1>::from_floats(
+                        let s_in_eval = Tensor::<Wgpu, 1>::from_floats(
                             &h_student_in[s0 * seq_stride..s1 * seq_stride],
                             &device,
                         )
                         .reshape([cur_b, eff_len, t_cfg.d_model]);
-                        let s_after_attn = s_layer.forward(s_in_eval);
-                        let s_next = frozen_mlp.forward(s_after_attn);
+                        let s_after_attn = s_valid.forward(s_in_eval);
+                        let s_next = mlp_wgpu.forward(s_after_attn);
                         let chunk = s_next
                             .into_data()
                             .as_slice::<f32>()
@@ -1926,6 +2119,9 @@ pub fn migrate_hf_transformer_to_bssm(
                             .to_vec();
                         next_student.extend_from_slice(&chunk);
                     }
+                    drop(s_valid);
+                    drop(mlp_wgpu);
+                    sync_gpu_wait(&device);
                     h_student_in = next_student;
                 }
                 if distill_cfg.stage1_hidden_steps > 0 || distill_cfg.stage2_kl_steps > 0 {
@@ -1935,7 +2131,9 @@ pub fn migrate_hf_transformer_to_bssm(
                 // 3d. Export Mamba mixer immediately unless held inside the final Stage 2 window
                 if stage2_window > 0 && layer_idx >= stage2_start_layer {
                     stage2_held_layers.push((layer_idx, s_layer));
-                    stage2_held_mlps.push(frozen_mlp);
+                    if let Some(mlp) = raw_mlp {
+                        stage2_held_raw_mlps.push(mlp);
+                    }
                 } else {
                     let mut batch = s_layer.extract_bssm_tensors(layer_idx)?;
                     if layer_idx == n_layers - 1 {
@@ -1950,7 +2148,8 @@ pub fn migrate_hf_transformer_to_bssm(
                         .send(batch)
                         .map_err(|_| anyhow!("writer thread terminated early"))?;
                     drop(s_layer);
-                    drop(frozen_mlp);
+                    drop(raw_mlp);
+                    sync_gpu_wait(&device);
                 }
 
                 eprintln!(
@@ -1978,6 +2177,18 @@ pub fn migrate_hf_transformer_to_bssm(
                         distill_cfg.top_k_vocab.max(16),
                     )?;
                     let u = sub.active_vocab_len;
+
+                    // Upload frozen Stage 2 MLPs only now that all Stage 1 loops have finished
+                    let stage2_held_mlps: Vec<FrozenSwiGluMlp<TrainBackend>> = stage2_held_raw_mlps
+                        .drain(..)
+                        .map(|raw| {
+                            FrozenSwiGluMlp::<TrainBackend>::from_raw_mlp(
+                                &raw,
+                                t_cfg.rms_norm_eps,
+                                &device,
+                            )
+                        })
+                        .collect();
 
                     let mut norm_f = RmsNorm::<TrainBackend>::new(
                         t_cfg.d_model,
@@ -2007,48 +2218,54 @@ pub fn migrate_hf_transformer_to_bssm(
                         &device,
                     )
                     .reshape([t_cfg.d_model, u]);
+                    let sub_head_wgpu = sub_head.clone().inner();
 
                     let criterion = CrossEntropyLossConfig::new().init(&device);
+                    let criterion_wgpu = CrossEntropyLossConfig::new().init(&device);
                     let mut optim = AdamWConfig::new()
                         .with_weight_decay(1e-4)
                         .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
                         .init();
                     let s2_base_lr = distill_cfg.stage2_lr.unwrap_or(distill_cfg.lr * 0.5);
 
-                    // Apples-to-apples Stage 2 start evaluation on mini-batch 0
+                    // Apples-to-apples Stage 2 start evaluation on mini-batch 0 (non-autodiff `Wgpu`)
                     let eval_b = mini_bs.min(num_seqs);
                     let eval_toks = eval_b * eff_len;
-                    let eval_s2_in = Tensor::<TrainBackend, 1>::from_floats(
+                    let eval_s2_in = Tensor::<Wgpu, 1>::from_floats(
                         &stage2_in_all[..eval_b * seq_stride],
                         &device,
                     )
                     .reshape([eval_b, eff_len, t_cfg.d_model]);
-                    let eval_t_logits = Tensor::<TrainBackend, 1>::from_floats(
+                    let eval_t_logits = Tensor::<Wgpu, 1>::from_floats(
                         &sub.teacher_sub_logits[..eval_toks * u],
                         &device,
                     )
                     .reshape([eval_toks, u]);
-                    let eval_targets = Tensor::<TrainBackend, 1, Int>::from_ints(
+                    let eval_targets = Tensor::<Wgpu, 1, Int>::from_ints(
                         &sub.sub_targets[..eval_toks],
                         &device,
                     );
+                    let stage2_held_mlps_valid: Vec<FrozenSwiGluMlp<Wgpu>> =
+                        stage2_held_mlps.iter().map(FrozenSwiGluMlp::valid).collect();
                     {
                         let s0_logits = tail
-                            .forward(eval_s2_in.clone(), &stage2_held_mlps)
+                            .valid()
+                            .forward(eval_s2_in.clone(), &stage2_held_mlps_valid)
                             .reshape([eval_toks, t_cfg.d_model])
-                            .matmul(sub_head.clone());
+                            .matmul(sub_head_wgpu.clone());
                         let kl0 = kl_divergence_loss(
                             s0_logits.clone(),
                             eval_t_logits.clone(),
                             distill_cfg.temperature,
                         );
-                        let ce0 = criterion.forward(s0_logits, eval_targets.clone());
+                        let ce0 = criterion_wgpu.forward(s0_logits, eval_targets.clone());
                         let loss0 = kl0
                             .clone()
                             .mul_scalar(distill_cfg.alpha_kl)
                             .add(ce0.mul_scalar(1.0 - distill_cfg.alpha_kl));
                         stage2_loss_start = scalar_f32(loss0);
                         kl_start = scalar_f32(kl0);
+                        sync_gpu_wait(&device);
                     }
 
                     for step in 0..distill_cfg.stage2_kl_steps {
@@ -2092,43 +2309,52 @@ pub fn migrate_hf_transformer_to_bssm(
                         let step_lr = cosine_lr(s2_base_lr, step, distill_cfg.stage2_kl_steps);
                         let grads = GradientsParams::from_grads(loss.backward(), &tail);
                         tail = optim.step(step_lr, tail, grads);
+                        sync_gpu_wait(&device);
                     }
 
-                    // Apples-to-apples Stage 2 end evaluation on mini-batch 0
+                    drop(optim);
+                    drop(stage2_held_mlps);
+                    drop(sub_head);
+                    sync_gpu_wait(&device);
+
+                    // Apples-to-apples Stage 2 end evaluation on mini-batch 0 (non-autodiff `Wgpu`)
+                    let tail_valid = tail.valid();
                     {
-                        let s1_logits = tail
-                            .forward(eval_s2_in, &stage2_held_mlps)
+                        let s1_logits = tail_valid
+                            .forward(eval_s2_in, &stage2_held_mlps_valid)
                             .reshape([eval_toks, t_cfg.d_model])
-                            .matmul(sub_head.clone());
+                            .matmul(sub_head_wgpu.clone());
                         let kl1 = kl_divergence_loss(
                             s1_logits.clone(),
                             eval_t_logits,
                             distill_cfg.temperature,
                         );
-                        let ce1 = criterion.forward(s1_logits, eval_targets);
+                        let ce1 = criterion_wgpu.forward(s1_logits, eval_targets);
                         let loss1 = kl1
                             .clone()
                             .mul_scalar(distill_cfg.alpha_kl)
                             .add(ce1.mul_scalar(1.0 - distill_cfg.alpha_kl));
                         stage2_loss_end = scalar_f32(loss1);
                         kl_end = scalar_f32(kl1);
+                        sync_gpu_wait(&device);
                     }
 
                     // Evaluate Teacher-vs-Student Top-1 & Top-5 agreement across all calibration tokens
+                    // strictly on non-autodiff `Wgpu`.
                     let mut student_all_sub_logits = Vec::with_capacity(total_tokens * u);
                     for s0 in (0..num_seqs).step_by(mini_bs) {
                         let s1 = (s0 + mini_bs).min(num_seqs);
                         let cur_b = s1 - s0;
                         let cur_toks = cur_b * eff_len;
-                        let s_in_eval = Tensor::<TrainBackend, 1>::from_floats(
+                        let s_in_eval = Tensor::<Wgpu, 1>::from_floats(
                             &stage2_in_all[s0 * seq_stride..s1 * seq_stride],
                             &device,
                         )
                         .reshape([cur_b, eff_len, t_cfg.d_model]);
-                        let s_logits = tail
-                            .forward(s_in_eval, &stage2_held_mlps)
+                        let s_logits = tail_valid
+                            .forward(s_in_eval, &stage2_held_mlps_valid)
                             .reshape([cur_toks, t_cfg.d_model])
-                            .matmul(sub_head.clone());
+                            .matmul(sub_head_wgpu.clone());
                         let chunk = s_logits
                             .into_data()
                             .as_slice::<f32>()
@@ -2136,6 +2362,11 @@ pub fn migrate_hf_transformer_to_bssm(
                             .to_vec();
                         student_all_sub_logits.extend_from_slice(&chunk);
                     }
+                    drop(tail_valid);
+                    drop(stage2_held_mlps_valid);
+                    drop(sub_head_wgpu);
+                    sync_gpu_wait(&device);
+
                     let (top1, top5) = compute_teacher_agreement(
                         &student_all_sub_logits,
                         &sub.teacher_sub_logits,
@@ -2167,6 +2398,7 @@ pub fn migrate_hf_transformer_to_bssm(
                             .send(batch)
                             .map_err(|_| anyhow!("writer thread terminated early"))?;
                     }
+                    sync_gpu_wait(&device);
                     break;
                 }
             }

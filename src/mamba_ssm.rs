@@ -37,7 +37,7 @@ pub struct RmsNorm<B: Backend> {
 
 impl<B: Backend> RmsNorm<B> {
     pub fn new(d_model: usize, eps: f32, device: &B::Device) -> Self {
-        let weight = Param::from_tensor(Tensor::<B, 1>::ones([d_model], device));
+        let weight = Param::from_tensor(Tensor::<B, 1>::ones([d_model], device).require_grad());
         Self { weight, eps }
     }
 
@@ -116,8 +116,9 @@ impl<B: Backend> MambaS6Layer<B> {
             conv_init[ch * d_conv + (d_conv - 1)] = 1.0;
         }
         let conv1d_w = Tensor::<B, 1>::from_floats(conv_init.as_slice(), device)
-            .reshape([d_inner, d_conv]);
-        let conv1d_b = Tensor::<B, 1>::zeros([d_inner], device);
+            .reshape([d_inner, d_conv])
+            .require_grad();
+        let conv1d_b = Tensor::<B, 1>::zeros([d_inner], device).require_grad();
 
         let x_proj = LinearConfig::new(d_inner, dt_rank + 2 * d_state)
             .with_bias(false)
@@ -137,10 +138,9 @@ impl<B: Backend> MambaS6Layer<B> {
                 dt + (-(-dt).exp_m1()).ln()
             })
             .collect();
-        dt_proj.bias = Some(Param::from_tensor(Tensor::<B, 1>::from_floats(
-            dt_bias_vals.as_slice(),
-            device,
-        )));
+        dt_proj.bias = Some(Param::from_tensor(
+            Tensor::<B, 1>::from_floats(dt_bias_vals.as_slice(), device).require_grad(),
+        ));
 
         // Standard S4D/Mamba initialization: A_log = ln(1..=d_state) so A = -(1..=d_state)
         let mut alog_vals = Vec::with_capacity(d_inner * d_state);
@@ -150,8 +150,9 @@ impl<B: Backend> MambaS6Layer<B> {
             }
         }
         let a_log_tensor = Tensor::<B, 1>::from_floats(alog_vals.as_slice(), device)
-            .reshape([d_inner, d_state]);
-        let d_skip_tensor = Tensor::<B, 1>::ones([d_inner], device);
+            .reshape([d_inner, d_state])
+            .require_grad();
+        let d_skip_tensor = Tensor::<B, 1>::ones([d_inner], device).require_grad();
 
         let out_proj = LinearConfig::new(d_inner, d_model)
             .with_bias(false)
