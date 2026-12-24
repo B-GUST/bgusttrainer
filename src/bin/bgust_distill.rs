@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Result};
+use bgustrainer::corpus::{load_corpus_from_path, CorpusConfig, LoadedCorpus};
 use bgustrainer::distill::{
     distill_transformer_to_mamba, migrate_hf_transformer_to_bssm, DistillConfig, DistillReport,
     LlamaTeacher, LlamaTeacherConfig,
@@ -59,6 +60,24 @@ struct Cli {
     /// Optional custom single calibration prompt (overrides built-in multi-domain corpus if set).
     #[arg(long)]
     calibration_text: Option<String>,
+
+    /// Optional multi-domain corpus path (a single `.txt`/`.md`/`.jsonl`/`.rs`/`.py` file or a
+    /// directory walked deterministically) loaded in streaming mode. Takes priority over
+    /// `--calibration-file` and `--calibration-text`.
+    #[arg(long)]
+    corpus_dir: Option<PathBuf>,
+
+    /// Stride between packed corpus windows (defaults to `--seq-len`; 0 also means `--seq-len`).
+    #[arg(long)]
+    corpus_stride: Option<usize>,
+
+    /// Deterministic seed for the corpus window shuffle.
+    #[arg(long, default_value_t = 42)]
+    corpus_seed: u64,
+
+    /// JSONL field holding the corpus text (fallbacks: `content`, then `prompt`).
+    #[arg(long, default_value = "text")]
+    jsonl_field: String,
 
     /// Token sequence length per calibration window.
     #[arg(long, default_value_t = 32)]
@@ -225,6 +244,57 @@ fn calibration_corpus_text(
     }
 }
 
+/// Calibration sequences for the HF path: `--corpus-dir` streaming
+/// multi-domain loading (priority), or the legacy `--calibration-file` /
+/// `--calibration-text` / built-in corpus. Returns the `LoadedCorpus`
+/// lineage when the streaming loader was used.
+fn build_distillation_sequences(
+    cli: &Cli,
+    tok_path: &std::path::Path,
+) -> Result<(Vec<Vec<i32>>, Option<LoadedCorpus>)> {
+    if let Some(corpus_path) = cli.corpus_dir.as_deref() {
+        let tokenizer = Tokenizer::from_file(tok_path).map_err(|e| {
+            anyhow!(
+                "--corpus-dir requires a tokenizer: failed to load {}: {e}",
+                tok_path.display()
+            )
+        })?;
+        let cfg = CorpusConfig {
+            seq_len: cli.seq_len,
+            stride: cli.corpus_stride.unwrap_or(cli.seq_len),
+            max_seqs: cli.max_seqs,
+            seed: cli.corpus_seed,
+            jsonl_field: cli.jsonl_field.clone(),
+        };
+        let loaded = load_corpus_from_path(corpus_path, &tokenizer, &cfg)?;
+        eprintln!(
+            "[bgust-distill] corpus: {} sequences x {} tokens from {} files ({} source bytes, {} tokens, stride={}, seed={}, sha256={})",
+            loaded.sequences.len(),
+            cli.seq_len,
+            loaded.total_source_files,
+            loaded.total_source_bytes,
+            loaded.total_tokens,
+            cfg.stride,
+            cfg.seed,
+            loaded.corpus_sha256
+        );
+        let seqs: Vec<Vec<i32>> = loaded
+            .sequences
+            .iter()
+            .map(|seq| seq.iter().map(|&token| token as i32).collect())
+            .collect();
+        return Ok((seqs, Some(loaded)));
+    }
+    let seqs = build_calibration_sequences(
+        tok_path,
+        cli.calibration_file.as_deref(),
+        cli.calibration_text.as_deref(),
+        cli.seq_len,
+        cli.max_seqs,
+    )?;
+    Ok((seqs, None))
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let lr = cli.lr.unwrap_or(if cli.demo { 1.5e-2 } else { 2.0e-3 });
@@ -304,6 +374,7 @@ fn main() -> Result<()> {
             anon_rss_mib,
             output_bytes,
             &demo_corpus_sha,
+            None,
             &report,
         )?;
 
@@ -330,22 +401,22 @@ fn main() -> Result<()> {
         .ok_or_else(|| anyhow!("specify either --hf-dir <DIR> or --demo"))?;
 
     let tok_path = hf_dir.join("tokenizer.json");
-    let seqs = build_calibration_sequences(
-        &tok_path,
-        cli.calibration_file.as_deref(),
-        cli.calibration_text.as_deref(),
-        cli.seq_len,
-        cli.max_seqs,
-    )?;
+    let (seqs, corpus_lineage) = build_distillation_sequences(&cli, &tok_path)?;
     let n_seqs = seqs.len();
-    let actual_seq_len = seqs[0].len();
-    let corpus_text =
-        calibration_corpus_text(cli.calibration_file.as_deref(), cli.calibration_text.as_deref())?;
-    let corpus_sha256 = sha256_hex(corpus_text.as_bytes());
-    eprintln!(
-        "[bgust-distill] calibration: {n_seqs} sequences x {actual_seq_len} tokens (mini_batch={}, stage1={}, stage2={}, stage2_layers={}, topk={})",
-        cli.mini_batch_size, cli.stage1_steps, cli.stage2_steps, cli.stage2_layers, cli.topk
-    );
+    let actual_seq_len = seqs.first().map(|seq| seq.len()).unwrap_or(cli.seq_len);
+    let corpus_sha256 = match &corpus_lineage {
+        Some(loaded) => loaded.corpus_sha256.clone(),
+        None => sha256_hex(
+            calibration_corpus_text(cli.calibration_file.as_deref(), cli.calibration_text.as_deref())?
+                .as_bytes(),
+        ),
+    };
+    if corpus_lineage.is_none() {
+        eprintln!(
+            "[bgust-distill] calibration: {n_seqs} sequences x {actual_seq_len} tokens (mini_batch={}, stage1={}, stage2={}, stage2_layers={}, topk={})",
+            cli.mini_batch_size, cli.stage1_steps, cli.stage2_steps, cli.stage2_layers, cli.topk
+        );
+    }
 
     let report = migrate_hf_transformer_to_bssm(
         hf_dir,
@@ -374,29 +445,33 @@ fn main() -> Result<()> {
         anon_rss_mib,
         output_bytes,
         &corpus_sha256,
+        corpus_lineage.as_ref(),
         &report,
     )?;
 
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "mode": "hf_layerwise_streaming",
-            "elapsed_secs": elapsed_secs,
-            "lr": lr,
-            "calibration_sequences": n_seqs,
-            "calibration_seq_len": actual_seq_len,
-            "peak_rss_mib": peak_rss_mib,
-            "anon_rss_mib": anon_rss_mib,
-            "output_bytes": output_bytes,
-            "hf_dir": hf_dir,
-            "out": cli.out,
-            "quant": target_quant,
-            "minio_uri": minio_uri,
-            "mlflow_run_id": mlflow_run_id,
-            "surreal_run_id": surreal_run_id,
-            "distill_report": report,
-        }))?
-    );
+    let mut summary = serde_json::json!({
+        "mode": "hf_layerwise_streaming",
+        "elapsed_secs": elapsed_secs,
+        "lr": lr,
+        "calibration_sequences": n_seqs,
+        "calibration_seq_len": actual_seq_len,
+        "peak_rss_mib": peak_rss_mib,
+        "anon_rss_mib": anon_rss_mib,
+        "output_bytes": output_bytes,
+        "hf_dir": hf_dir,
+        "out": cli.out,
+        "quant": target_quant,
+        "minio_uri": minio_uri,
+        "mlflow_run_id": mlflow_run_id,
+        "surreal_run_id": surreal_run_id,
+        "distill_report": report,
+    });
+    if let Some(loaded) = &corpus_lineage {
+        summary["corpus_sha256"] = serde_json::json!(loaded.corpus_sha256);
+        summary["corpus_total_tokens"] = serde_json::json!(loaded.total_tokens);
+        summary["corpus_source_files"] = serde_json::json!(loaded.total_source_files);
+    }
+    println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
 }
 
@@ -413,12 +488,13 @@ fn publish_artifacts_and_lineage(
     anon_rss_mib: Option<f64>,
     output_bytes: u64,
     corpus_sha256: &str,
+    corpus: Option<&LoadedCorpus>,
     report: &DistillReport,
 ) -> Result<(Option<String>, Option<String>, Option<String>)> {
     if cli.minio_bucket.is_none() && cli.mlflow_url.is_none() && cli.surrealdb_url.is_none() {
         return Ok((None, None, None));
     }
-    let params = [
+    let mut params = vec![
         ("quant", format!("{target_quant:?}")),
         ("d_state", cli.d_state.to_string()),
         ("reversible", cli.reversible.to_string()),
@@ -431,6 +507,11 @@ fn publish_artifacts_and_lineage(
         ("calibration_sequences", n_seqs.to_string()),
         ("calibration_seq_len", actual_seq_len.to_string()),
     ];
+    // Streaming-corpus lineage in params (legacy runs stay byte-identical).
+    if let Some(loaded) = corpus {
+        params.push(("corpus_total_tokens", loaded.total_tokens.to_string()));
+        params.push(("corpus_source_files", loaded.total_source_files.to_string()));
+    }
     let metrics = [
         ("stage1_mse_start", report.stage1_mse_start as f64),
         ("stage1_mse_end", report.stage1_mse_end as f64),
@@ -485,6 +566,11 @@ fn publish_artifacts_and_lineage(
                 .await?;
             if let Some(uri) = &minio_uri {
                 mlflow.set_tag(&run_id, "bssm_s3_uri", uri).await?;
+            }
+            if let Some(loaded) = corpus {
+                mlflow
+                    .set_tag(&run_id, "corpus_sha256", &loaded.corpus_sha256)
+                    .await?;
             }
 
             for (k, v) in params.iter() {
@@ -601,6 +687,131 @@ mod tests {
         assert_eq!(
             calibration_corpus_text(None, None).unwrap(),
             DEFAULT_CALIBRATION_CORPUS.join(" ")
+        );
+    }
+
+    #[test]
+    fn test_corpus_flags_parse_with_defaults_and_priority_over_legacy() {
+        let cli = Cli::try_parse_from([
+            "bgust-distill",
+            "--out",
+            "/tmp/model.bssm",
+            "--corpus-dir",
+            "/data/corpus",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.corpus_dir.as_deref(),
+            Some(std::path::Path::new("/data/corpus"))
+        );
+        assert_eq!(cli.corpus_stride, None);
+        assert_eq!(cli.corpus_seed, 42);
+        assert_eq!(cli.jsonl_field, "text");
+
+        let cli = Cli::try_parse_from([
+            "bgust-distill",
+            "--out",
+            "/tmp/model.bssm",
+            "--corpus-dir",
+            "/data/corpus",
+            "--corpus-stride",
+            "8",
+            "--corpus-seed",
+            "7",
+            "--jsonl-field",
+            "content",
+        ])
+        .unwrap();
+        assert_eq!(cli.corpus_stride, Some(8));
+        assert_eq!(cli.corpus_seed, 7);
+        assert_eq!(cli.jsonl_field, "content");
+
+        // Legacy-only invocation still parses identically (no corpus flags).
+        let cli = Cli::try_parse_from([
+            "bgust-distill",
+            "--out",
+            "/tmp/model.bssm",
+            "--calibration-file",
+            "/tmp/calib.txt",
+            "--calibration-text",
+            "inline",
+        ])
+        .unwrap();
+        assert_eq!(cli.corpus_dir, None);
+        assert!(cli.calibration_file.is_some());
+        assert!(cli.calibration_text.is_some());
+    }
+
+    #[test]
+    fn test_build_distillation_sequences_corpus_dir_overrides_calibration_file() {
+        let hf = tempfile::tempdir().unwrap();
+        let corpus = tempfile::tempdir().unwrap();
+        let legacy = tempfile::tempdir().unwrap();
+
+        // In-memory WordLevel tokenizer spec written as tokenizer.json
+        // (canonical tokenizer.json schema, 100% offline).
+        let mut vocab = serde_json::Map::new();
+        for i in 0..16u32 {
+            vocab.insert(format!("w{i}"), serde_json::json!(i));
+        }
+        vocab.insert("<unk>".to_string(), serde_json::json!(9999u32));
+        let spec = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": { "type": "Whitespace" },
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": vocab,
+                "unk_token": "<unk>",
+            },
+        });
+        let tok_path = hf.path().join("tokenizer.json");
+        std::fs::write(&tok_path, spec.to_string()).unwrap();
+
+        // Corpus directory (a.txt only) + a legacy calibration file that
+        // must be ignored because --corpus-dir takes priority.
+        std::fs::write(corpus.path().join("a.txt"), "w0 w1 w2 w3 w4 w5 w6 w7").unwrap();
+        let legacy_file = legacy.path().join("legacy.txt");
+        std::fs::write(&legacy_file, "w8 w9 w10 w11 w12 w13 w14 w15").unwrap();
+
+        let cli = Cli::try_parse_from([
+            "bgust-distill",
+            "--out",
+            "/tmp/model.bssm",
+            "--hf-dir",
+            hf.path().to_str().unwrap(),
+            "--corpus-dir",
+            corpus.path().to_str().unwrap(),
+            "--calibration-file",
+            legacy_file.to_str().unwrap(),
+            "--seq-len",
+            "4",
+            "--corpus-stride",
+            "2",
+            "--corpus-seed",
+            "9",
+        ])
+        .unwrap();
+
+        let (seqs, lineage) = build_distillation_sequences(&cli, &tok_path).unwrap();
+        let loaded = lineage.expect("corpus lineage must be Some with --corpus-dir");
+        assert_eq!(loaded.total_source_files, 1);
+        assert_eq!(loaded.total_tokens, 8);
+        // 8 tokens, seq_len 4, stride 2 -> windows at 0, 2, 4 -> 3 windows.
+        assert_eq!(seqs.len(), 3);
+        for seq in &seqs {
+            assert_eq!(seq.len(), 4);
+            assert!(seq.iter().all(|&token| (token as u32) < 8));
+        }
+        // The fingerprint covers exactly the raw corpus file bytes.
+        assert_eq!(
+            loaded.corpus_sha256,
+            sha256_hex(&std::fs::read(corpus.path().join("a.txt")).unwrap())
         );
     }
 }
