@@ -22,6 +22,7 @@ enum QuantArg {
     F32,
     Q8_0,
     Q4_0,
+    Iq4Xs,
 }
 
 impl From<QuantArg> for DType {
@@ -30,6 +31,7 @@ impl From<QuantArg> for DType {
             QuantArg::F32 => DType::F32,
             QuantArg::Q8_0 => DType::Q8_0,
             QuantArg::Q4_0 => DType::Q4_0,
+            QuantArg::Iq4Xs => DType::Iq4Xs,
         }
     }
 }
@@ -138,6 +140,18 @@ struct Cli {
     /// Fixed O(1) sliding-window KV cache size for preserved hybrid attention layers.
     #[arg(long, default_value_t = 512)]
     attn_window: usize,
+
+    /// Gradient accumulation micro-steps per optimizer step (`>= 1`) for O(1) VRAM scaling.
+    #[arg(long, default_value_t = 1)]
+    grad_accum: usize,
+
+    /// Optional directory for atomic SHA-256 per-layer resumable checkpoints.
+    #[arg(long)]
+    resume_dir: Option<PathBuf>,
+
+    /// Enable RADLADS-style progressive sequence-length curriculum during Stage 2.
+    #[arg(long, default_value_t = false)]
+    stage2_curriculum: bool,
 
     /// Optional MinIO/S3 bucket to upload the generated `.bssm` artifact (e.g. `bgust-models`).
     #[arg(long)]
@@ -309,7 +323,7 @@ fn main() -> Result<()> {
     let stage2_lr = cli
         .stage2_lr
         .or(if cli.demo { None } else { Some(3.0e-4) });
-    let d_cfg = DistillConfig {
+    let mut d_cfg = DistillConfig {
         temperature: 2.0,
         stage1_hidden_steps: cli.stage1_steps,
         stage2_kl_steps: cli.stage2_steps,
@@ -321,6 +335,10 @@ fn main() -> Result<()> {
         stage2_lr,
         hybrid_attn_every: cli.hybrid_attn_every,
         attn_window_size: cli.attn_window,
+        grad_accum_steps: cli.grad_accum.max(1),
+        resume_dir: cli.resume_dir.clone(),
+        corpus_sha256: None,
+        stage2_curriculum: cli.stage2_curriculum,
     };
     let target_quant: DType = cli.quant.into();
     let t0 = Instant::now();
@@ -427,6 +445,8 @@ fn main() -> Result<()> {
             cli.mini_batch_size, cli.stage1_steps, cli.stage2_steps, cli.stage2_layers, cli.topk
         );
     }
+
+    d_cfg.corpus_sha256 = Some(corpus_sha256.clone());
 
     let report = migrate_hf_transformer_to_bssm(
         hf_dir,

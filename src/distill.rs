@@ -14,6 +14,7 @@
 //! 5. Export directly from Burn → `.bssm` (and optionally quantize to `Q4_0`/`Q8_0`)
 //!    for zero-copy C11 SIMD inference in `bgustssm` / `bgustinfer`.
 
+use crate::checkpoint::{CheckpointSignature, CheckpointStore};
 use crate::mamba_ssm::{ExtractedTensorF32, MambaS6Layer, MambaS6Lm, RmsNorm, SsmLmConfig};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use bgustssm::convert::{bf16_bits_to_f32, f16_bits_to_f32};
@@ -28,7 +29,7 @@ use burn::grad_clipping::GradientClippingConfig;
 use burn::module::{AutodiffModule, Param};
 use burn::nn::loss::CrossEntropyLossConfig;
 use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig};
-use burn::optim::{AdamWConfig, GradientsParams, Optimizer};
+use burn::optim::{AdamWConfig, GradientsAccumulator, GradientsParams, Optimizer};
 use burn::prelude::*;
 use burn::record::{BinBytesRecorder, FullPrecisionSettings, Recorder};
 use burn::tensor::activation::{log_softmax, silu, softmax};
@@ -1203,6 +1204,20 @@ pub struct DistillConfig {
     /// Fixed O(1) circular sliding-window KV cache length for preserved hybrid layers.
     #[serde(default = "default_attn_window_size")]
     pub attn_window_size: usize,
+    /// Gradient accumulation micro-steps per AdamW update (`>= 1`; simulates larger
+    /// effective batch sizes in strict O(1) GPU VRAM).
+    #[serde(default = "default_grad_accum_steps")]
+    pub grad_accum_steps: usize,
+    /// Optional directory for atomic per-layer resumable checkpoints (`--resume-dir`).
+    #[serde(default)]
+    pub resume_dir: Option<PathBuf>,
+    /// Optional corpus SHA-256 fingerprint verified when resuming from `resume_dir`.
+    #[serde(default)]
+    pub corpus_sha256: Option<String>,
+    /// Progressive Stage 2 sequence-length curriculum (RADLADS-inspired: first half
+    /// of Stage 2 steps train on `eff_len / 2`, second half on full `eff_len`).
+    #[serde(default)]
+    pub stage2_curriculum: bool,
 }
 
 fn default_mini_batch_size() -> usize {
@@ -1216,6 +1231,9 @@ fn default_top_k_vocab() -> usize {
 }
 fn default_attn_window_size() -> usize {
     512
+}
+fn default_grad_accum_steps() -> usize {
+    1
 }
 
 impl Default for DistillConfig {
@@ -1232,6 +1250,10 @@ impl Default for DistillConfig {
             stage2_lr: None,
             hybrid_attn_every: 0,
             attn_window_size: default_attn_window_size(),
+            grad_accum_steps: default_grad_accum_steps(),
+            resume_dir: None,
+            corpus_sha256: None,
+            stage2_curriculum: false,
         }
     }
 }
@@ -1855,7 +1877,10 @@ pub fn migrate_hf_transformer_to_bssm(
         flat_tgt.extend_from_slice(&seq[1..]);
     }
 
-    if !matches!(target_quant, DType::F32 | DType::Q8_0 | DType::Q4_0) {
+    if !matches!(
+        target_quant,
+        DType::F32 | DType::Q8_0 | DType::Q4_0 | DType::Iq4Xs
+    ) {
         bail!("unsupported target quantization {:?} for migration", target_quant);
     }
 
@@ -1962,6 +1987,34 @@ pub fn migrate_hf_transformer_to_bssm(
     let mut teacher_top1_agreement = 0.0f32;
     let mut teacher_top5_agreement = 0.0f32;
 
+    let mut ckpt_store = if let Some(dir) = &distill_cfg.resume_dir {
+        let sig = CheckpointSignature {
+            corpus_sha256: distill_cfg
+                .corpus_sha256
+                .clone()
+                .unwrap_or_else(|| "unspecified".to_string()),
+            n_layers,
+            d_model: t_cfg.d_model,
+            d_state,
+            reversible,
+            hybrid_attn_every: distill_cfg.hybrid_attn_every,
+            num_seqs,
+            eff_len,
+        };
+        Some(CheckpointStore::open_or_create(dir, sig)?)
+    } else {
+        None
+    };
+    let resume_from = ckpt_store
+        .as_ref()
+        .map(|s| s.completed_prefix_layers().min(stage2_start_layer))
+        .unwrap_or(0);
+    if resume_from > 0 {
+        eprintln!(
+            "[bgust-distill] resuming from verified checkpoint: skipping layers 0..{resume_from}/{n_layers}"
+        );
+    }
+
     // 3. Bounded 3-thread streaming pipeline (`sync_channel(1)` = strict O(1 layer) RAM/VRAM):
     //    - Thread 1 (Prefetcher): decodes layer L+1 from mmap while GPU trains layer L
     //    - Thread 2 (GPU main): teacher[L] forward (RoPE) -> drop teacher -> student[L] Stage 1
@@ -1973,7 +2026,7 @@ pub fn migrate_hf_transformer_to_bssm(
     let pipeline_res: Result<()> = std::thread::scope(|scope| {
         let store_ref = &store;
         let prefetcher = scope.spawn(move || {
-            for layer_idx in 0..n_layers {
+            for layer_idx in resume_from..n_layers {
                 let res = load_raw_teacher_layer(store_ref, layer_idx).map(|w| (layer_idx, w));
                 if tx_teacher.send(res).is_err() {
                     break;
@@ -1993,8 +2046,20 @@ pub fn migrate_hf_transformer_to_bssm(
             Ok(())
         });
 
-        let mut h_teacher_in = h_init.clone();
-        let mut h_student_in = h_init;
+        let (mut h_teacher_in, mut h_student_in) = if resume_from > 0 {
+            let ckpt = ckpt_store
+                .as_ref()
+                .ok_or_else(|| anyhow!("checkpoint store missing during resume"))?;
+            for l_idx in 0..resume_from {
+                let batch = ckpt.load_layer(l_idx)?;
+                tx_export
+                    .send(batch)
+                    .map_err(|_| anyhow!("writer thread terminated early during resume"))?;
+            }
+            ckpt.load_hidden_states()?
+        } else {
+            (h_init.clone(), h_init)
+        };
         let mut stage2_in_cache: Option<Vec<f32>> = None;
         let mut stage2_held_layers: Vec<(usize, MambaS6Layer<TrainBackend>)> =
             Vec::with_capacity(stage2_window);
@@ -2002,8 +2067,9 @@ pub fn migrate_hf_transformer_to_bssm(
 
         let gpu_res: Result<()> = (|| {
             let n_mbs = num_seqs.div_ceil(mini_bs);
+            let grad_accum = distill_cfg.grad_accum_steps.max(1);
             let recorder = BinBytesRecorder::<FullPrecisionSettings>::new();
-            for expected_idx in 0..n_layers {
+            for expected_idx in resume_from..n_layers {
                 let (layer_idx, raw_teacher) = rx_teacher
                     .recv()
                     .map_err(|_| anyhow!("prefetcher channel closed at layer {expected_idx}"))??;
@@ -2078,6 +2144,11 @@ pub fn migrate_hf_transformer_to_bssm(
                             teacher_norm_w,
                         ));
                     }
+                    if let Some(ckpt) = ckpt_store.as_mut() {
+                        if layer_idx < stage2_start_layer {
+                            ckpt.save_layer(layer_idx, &batch, &h_teacher_in, &h_student_in)?;
+                        }
+                    }
                     drop(raw_teacher);
                     tx_export
                         .send(batch)
@@ -2145,6 +2216,12 @@ pub fn migrate_hf_transformer_to_bssm(
                 drop(raw_teacher);
 
                 // Stream the frozen pretrained MLP tensors immediately to Thread 3
+                // (keep a clone only when checkpointing this layer for resume).
+                let mlp_ckpt_clone = if ckpt_store.is_some() && layer_idx < stage2_start_layer {
+                    Some(mlp_export_batch.clone())
+                } else {
+                    None
+                };
                 tx_export
                     .send(mlp_export_batch)
                     .map_err(|_| anyhow!("writer thread terminated early"))?;
@@ -2190,36 +2267,73 @@ pub fn migrate_hf_transformer_to_bssm(
                     let check_interval = (distill_cfg.stage1_hidden_steps / 4).max(4);
                     let tf_cutoff = distill_cfg.stage1_hidden_steps / 2;
                     for step in 0..distill_cfg.stage1_hidden_steps {
-                        let mb_idx = step % n_mbs;
-                        let s0 = mb_idx * mini_bs;
-                        let s1 = (s0 + mini_bs).min(num_seqs);
-                        let cur_b = s1 - s0;
-                        let src_buf = if step < tf_cutoff {
-                            &h_teacher_in[s0 * seq_stride..s1 * seq_stride]
-                        } else {
-                            &h_student_in[s0 * seq_stride..s1 * seq_stride]
-                        };
-                        let s_in_t = Tensor::<TrainBackend, 1>::from_floats(src_buf, &device)
-                            .reshape([cur_b, eff_len, t_cfg.d_model]);
-                        let t_in_t = Tensor::<TrainBackend, 1>::from_floats(
-                            &h_teacher_in[s0 * seq_stride..s1 * seq_stride],
-                            &device,
-                        )
-                        .reshape([cur_b, eff_len, t_cfg.d_model]);
-                        let t_target = Tensor::<TrainBackend, 1>::from_floats(
-                            &h_teacher_after_attn[s0 * seq_stride..s1 * seq_stride],
-                            &device,
-                        )
-                        .reshape([cur_b, eff_len, t_cfg.d_model]);
-
-                        let s_out = s_layer.forward(s_in_t.clone());
-                        let loss = delta_alignment_loss(s_in_t, s_out, t_in_t, t_target);
                         let step_lr =
                             cosine_lr(distill_cfg.lr, step, distill_cfg.stage1_hidden_steps);
-                        let grads = GradientsParams::from_grads(loss.backward(), &s_layer);
-                        s_layer = optim.step(step_lr, s_layer, grads);
+                        if grad_accum <= 1 {
+                            let mb_idx = step % n_mbs;
+                            let s0 = mb_idx * mini_bs;
+                            let s1 = (s0 + mini_bs).min(num_seqs);
+                            let cur_b = s1 - s0;
+                            let src_buf = if step < tf_cutoff {
+                                &h_teacher_in[s0 * seq_stride..s1 * seq_stride]
+                            } else {
+                                &h_student_in[s0 * seq_stride..s1 * seq_stride]
+                            };
+                            let s_in_t = Tensor::<TrainBackend, 1>::from_floats(src_buf, &device)
+                                .reshape([cur_b, eff_len, t_cfg.d_model]);
+                            let t_in_t = Tensor::<TrainBackend, 1>::from_floats(
+                                &h_teacher_in[s0 * seq_stride..s1 * seq_stride],
+                                &device,
+                            )
+                            .reshape([cur_b, eff_len, t_cfg.d_model]);
+                            let t_target = Tensor::<TrainBackend, 1>::from_floats(
+                                &h_teacher_after_attn[s0 * seq_stride..s1 * seq_stride],
+                                &device,
+                            )
+                            .reshape([cur_b, eff_len, t_cfg.d_model]);
+
+                            let s_out = s_layer.forward(s_in_t.clone());
+                            let loss = delta_alignment_loss(s_in_t, s_out, t_in_t, t_target);
+                            let grads = GradientsParams::from_grads(loss.backward(), &s_layer);
+                            s_layer = optim.step(step_lr, s_layer, grads);
+                            sync_gpu_wait(&device);
+                        } else {
+                            let mut acc = GradientsAccumulator::<MambaS6Layer<TrainBackend>>::new();
+                            for micro in 0..grad_accum {
+                                let mb_idx = (step * grad_accum + micro) % n_mbs;
+                                let s0 = mb_idx * mini_bs;
+                                let s1 = (s0 + mini_bs).min(num_seqs);
+                                let cur_b = s1 - s0;
+                                let src_buf = if step < tf_cutoff {
+                                    &h_teacher_in[s0 * seq_stride..s1 * seq_stride]
+                                } else {
+                                    &h_student_in[s0 * seq_stride..s1 * seq_stride]
+                                };
+                                let s_in_t =
+                                    Tensor::<TrainBackend, 1>::from_floats(src_buf, &device)
+                                        .reshape([cur_b, eff_len, t_cfg.d_model]);
+                                let t_in_t = Tensor::<TrainBackend, 1>::from_floats(
+                                    &h_teacher_in[s0 * seq_stride..s1 * seq_stride],
+                                    &device,
+                                )
+                                .reshape([cur_b, eff_len, t_cfg.d_model]);
+                                let t_target = Tensor::<TrainBackend, 1>::from_floats(
+                                    &h_teacher_after_attn[s0 * seq_stride..s1 * seq_stride],
+                                    &device,
+                                )
+                                .reshape([cur_b, eff_len, t_cfg.d_model]);
+
+                                let s_out = s_layer.forward(s_in_t.clone());
+                                let loss = delta_alignment_loss(s_in_t, s_out, t_in_t, t_target)
+                                    .div_scalar(grad_accum as f32);
+                                let grads = GradientsParams::from_grads(loss.backward(), &s_layer);
+                                acc.accumulate(&s_layer, grads);
+                                sync_gpu_wait(&device);
+                            }
+                            s_layer = optim.step(step_lr, s_layer, acc.grads());
+                            sync_gpu_wait(&device);
+                        }
                         best_is_latest = false;
-                        sync_gpu_wait(&device);
 
                         if (step + 1) % check_interval == 0
                             || step + 1 == distill_cfg.stage1_hidden_steps
@@ -2305,6 +2419,18 @@ pub fn migrate_hf_transformer_to_bssm(
                     }
                 } else {
                     let mut batch = s_layer.extract_bssm_tensors(layer_idx)?;
+                    if let Some(ckpt) = ckpt_store.as_mut() {
+                        if layer_idx < stage2_start_layer {
+                            let mut full_ckpt_batch = mlp_ckpt_clone.unwrap_or_default();
+                            full_ckpt_batch.extend(batch.iter().cloned());
+                            ckpt.save_layer(
+                                layer_idx,
+                                &full_ckpt_batch,
+                                &h_teacher_in,
+                                &h_student_in,
+                            )?;
+                        }
+                    }
                     if layer_idx == n_layers - 1 {
                         let teacher_norm_w = store.read_1d_f32("model.norm.weight")?;
                         batch.push((
@@ -2438,47 +2564,108 @@ pub fn migrate_hf_transformer_to_bssm(
                     }
 
                     for step in 0..distill_cfg.stage2_kl_steps {
-                        let mb_idx = step % n_mbs;
-                        let s0 = mb_idx * mini_bs;
-                        let s1 = (s0 + mini_bs).min(num_seqs);
-                        let cur_b = s1 - s0;
-                        let tok0 = s0 * eff_len;
-                        let tok1 = s1 * eff_len;
-                        let cur_toks = cur_b * eff_len;
-
-                        let s_in_t = Tensor::<TrainBackend, 1>::from_floats(
-                            &stage2_in_all[s0 * seq_stride..s1 * seq_stride],
-                            &device,
-                        )
-                        .reshape([cur_b, eff_len, t_cfg.d_model]);
-                        let teacher_logits = Tensor::<TrainBackend, 1>::from_floats(
-                            &sub.teacher_sub_logits[tok0 * u..tok1 * u],
-                            &device,
-                        )
-                        .reshape([cur_toks, u]);
-                        let s_targets = Tensor::<TrainBackend, 1, Int>::from_ints(
-                            &sub.sub_targets[tok0..tok1],
-                            &device,
-                        );
-
-                        let h_out = tail.forward(s_in_t, &stage2_held_mlps);
-                        let s_logits = h_out
-                            .reshape([cur_toks, t_cfg.d_model])
-                            .matmul(sub_head.clone());
-                        let kl = kl_divergence_loss(
-                            s_logits.clone(),
-                            teacher_logits,
-                            distill_cfg.temperature,
-                        );
-                        let ce = criterion.forward(s_logits, s_targets);
-                        let loss = kl
-                            .mul_scalar(distill_cfg.alpha_kl)
-                            .add(ce.mul_scalar(1.0 - distill_cfg.alpha_kl));
-
                         let step_lr = cosine_lr(s2_base_lr, step, distill_cfg.stage2_kl_steps);
-                        let grads = GradientsParams::from_grads(loss.backward(), &tail);
-                        tail = optim.step(step_lr, tail, grads);
-                        sync_gpu_wait(&device);
+                        let use_short_len = distill_cfg.stage2_curriculum
+                            && eff_len >= 8
+                            && step < distill_cfg.stage2_kl_steps / 2;
+                        let step_len = if use_short_len {
+                            (eff_len / 2).max(2)
+                        } else {
+                            eff_len
+                        };
+
+                        let run_s2_micro = |micro_step: usize, tail_ref: &Stage2Tail<TrainBackend>| {
+                            let mb_idx = micro_step % n_mbs;
+                            let s0 = mb_idx * mini_bs;
+                            let s1 = (s0 + mini_bs).min(num_seqs);
+                            let cur_b = s1 - s0;
+                            let cur_toks = cur_b * step_len;
+
+                            let (s_in_t, teacher_logits, s_targets) = if step_len == eff_len {
+                                let tok0 = s0 * eff_len;
+                                let tok1 = s1 * eff_len;
+                                (
+                                    Tensor::<TrainBackend, 1>::from_floats(
+                                        &stage2_in_all[s0 * seq_stride..s1 * seq_stride],
+                                        &device,
+                                    )
+                                    .reshape([cur_b, eff_len, t_cfg.d_model]),
+                                    Tensor::<TrainBackend, 1>::from_floats(
+                                        &sub.teacher_sub_logits[tok0 * u..tok1 * u],
+                                        &device,
+                                    )
+                                    .reshape([cur_toks, u]),
+                                    Tensor::<TrainBackend, 1, Int>::from_ints(
+                                        &sub.sub_targets[tok0..tok1],
+                                        &device,
+                                    ),
+                                )
+                            } else {
+                                let mut in_buf = Vec::with_capacity(cur_toks * t_cfg.d_model);
+                                let mut tl_buf = Vec::with_capacity(cur_toks * u);
+                                let mut tg_buf = Vec::with_capacity(cur_toks);
+                                for seq_i in s0..s1 {
+                                    let h_off = seq_i * seq_stride;
+                                    in_buf.extend_from_slice(
+                                        &stage2_in_all[h_off..h_off + step_len * t_cfg.d_model],
+                                    );
+                                    let t_off = seq_i * eff_len;
+                                    tl_buf.extend_from_slice(
+                                        &sub.teacher_sub_logits[t_off * u..(t_off + step_len) * u],
+                                    );
+                                    tg_buf.extend_from_slice(
+                                        &sub.sub_targets[t_off..t_off + step_len],
+                                    );
+                                }
+                                (
+                                    Tensor::<TrainBackend, 1>::from_floats(
+                                        in_buf.as_slice(),
+                                        &device,
+                                    )
+                                    .reshape([cur_b, step_len, t_cfg.d_model]),
+                                    Tensor::<TrainBackend, 1>::from_floats(
+                                        tl_buf.as_slice(),
+                                        &device,
+                                    )
+                                    .reshape([cur_toks, u]),
+                                    Tensor::<TrainBackend, 1, Int>::from_ints(
+                                        tg_buf.as_slice(),
+                                        &device,
+                                    ),
+                                )
+                            };
+
+                            let h_out = tail_ref.forward(s_in_t, &stage2_held_mlps);
+                            let s_logits = h_out
+                                .reshape([cur_toks, t_cfg.d_model])
+                                .matmul(sub_head.clone());
+                            let kl = kl_divergence_loss(
+                                s_logits.clone(),
+                                teacher_logits,
+                                distill_cfg.temperature,
+                            );
+                            let ce = criterion.forward(s_logits, s_targets);
+                            kl.mul_scalar(distill_cfg.alpha_kl)
+                                .add(ce.mul_scalar(1.0 - distill_cfg.alpha_kl))
+                        };
+
+                        if grad_accum <= 1 {
+                            let loss = run_s2_micro(step, &tail);
+                            let grads = GradientsParams::from_grads(loss.backward(), &tail);
+                            tail = optim.step(step_lr, tail, grads);
+                            sync_gpu_wait(&device);
+                        } else {
+                            let mut acc = GradientsAccumulator::<Stage2Tail<TrainBackend>>::new();
+                            for micro in 0..grad_accum {
+                                let loss = run_s2_micro(step * grad_accum + micro, &tail)
+                                    .div_scalar(grad_accum as f32);
+                                let grads = GradientsParams::from_grads(loss.backward(), &tail);
+                                acc.accumulate(&tail, grads);
+                                sync_gpu_wait(&device);
+                            }
+                            tail = optim.step(step_lr, tail, acc.grads());
+                            sync_gpu_wait(&device);
+                        }
                     }
 
                     drop(optim);

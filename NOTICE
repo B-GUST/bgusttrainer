@@ -1,0 +1,26 @@
+bgusttrainer — B-GUST Ecosystem native inference engine
+Copyright (c) 2026 Benito August / B-GUST Ecosystem
+
+This product includes software developed by Benito August for the
+B-GUST Ecosystem (https://bgustops.com).
+
+Dual-licensed under AGPL-3.0-only OR LicenseRef-BGUST-Commercial.
+See LICENSE (GNU Affero General Public License v3.0, full text) and
+COMMERCIAL_LICENSE.md (B-GUST Commercial License). Licensing contact:
+services@bgustops.com.
+
+Third-party components and credits
+===================================
+
+- bgustssm (B-GUST Ecosystem, by Benito August): native Rust + C11 SIMD
+  kernels for SSM/Mamba2 inference, used as the embedded backend.
+- Axum (MIT): HTTP web framework powering the OpenAI/Ollama-compatible
+  API surface.
+- Tokio (MIT): asynchronous runtime for the server and streaming I/O.
+- llama.cpp (MIT): native GGUF inference backend consumed via its
+  llama-server HTTP interface (and optional dlopen FFI).
+- MinIO (AGPL-3.0): S3-compatible object storage used as the GGUF model
+  registry backend.
+
+This NOTICE file is a mandatory attribution artifact of the dual
+licensing scheme; do not remove it from distributions.
