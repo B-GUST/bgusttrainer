@@ -131,6 +131,14 @@ struct Cli {
     #[arg(long)]
     stage2_lr: Option<f64>,
 
+    /// Preserve 1 exact GQA Sliding-Window Attention layer every N layers (`0` = pure Mamba-2, `8` = 1:8 hybrid).
+    #[arg(long, default_value_t = 0)]
+    hybrid_attn_every: usize,
+
+    /// Fixed O(1) sliding-window KV cache size for preserved hybrid attention layers.
+    #[arg(long, default_value_t = 512)]
+    attn_window: usize,
+
     /// Optional MinIO/S3 bucket to upload the generated `.bssm` artifact (e.g. `bgust-models`).
     #[arg(long)]
     minio_bucket: Option<String>,
@@ -311,6 +319,8 @@ fn main() -> Result<()> {
         stage2_layers: cli.stage2_layers,
         top_k_vocab: cli.topk,
         stage2_lr,
+        hybrid_attn_every: cli.hybrid_attn_every,
+        attn_window_size: cli.attn_window,
     };
     let target_quant: DType = cli.quant.into();
     let t0 = Instant::now();

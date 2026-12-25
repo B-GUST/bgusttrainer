@@ -19,8 +19,8 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use bgustssm::convert::{bf16_bits_to_f32, f16_bits_to_f32};
 use bgustssm::{
     encode_f32_tensor_for_bssm, quantize_q4_0, quantize_q8_0, should_quantize_tensor,
-    BssmStreamWriter, DType, ModelArch, ModelConfig, FLAG_HAS_MLP, FLAG_REVERSIBLE_COUPLING,
-    FLAG_TIED_EMBEDDINGS,
+    BssmStreamWriter, DType, ModelArch, ModelConfig, FLAG_HAS_HYBRID_ATTN, FLAG_HAS_MLP,
+    FLAG_REVERSIBLE_COUPLING, FLAG_TIED_EMBEDDINGS,
 };
 use burn::backend::wgpu::WgpuDevice;
 use burn::backend::{Autodiff, Wgpu};
@@ -1196,6 +1196,13 @@ pub struct DistillConfig {
     pub top_k_vocab: usize,
     #[serde(default)]
     pub stage2_lr: Option<f64>,
+    /// Preserve 1 exact GQA Sliding-Window Attention layer every `N` layers
+    /// (`0` = pure Mamba-2; e.g. `8` = 1:8 Hybrid Mamba-2 + GQA SWA).
+    #[serde(default)]
+    pub hybrid_attn_every: usize,
+    /// Fixed O(1) circular sliding-window KV cache length for preserved hybrid layers.
+    #[serde(default = "default_attn_window_size")]
+    pub attn_window_size: usize,
 }
 
 fn default_mini_batch_size() -> usize {
@@ -1206,6 +1213,9 @@ fn default_stage2_layers() -> usize {
 }
 fn default_top_k_vocab() -> usize {
     128
+}
+fn default_attn_window_size() -> usize {
+    512
 }
 
 impl Default for DistillConfig {
@@ -1220,6 +1230,8 @@ impl Default for DistillConfig {
             stage2_layers: default_stage2_layers(),
             top_k_vocab: default_top_k_vocab(),
             stage2_lr: None,
+            hybrid_attn_every: 0,
+            attn_window_size: default_attn_window_size(),
         }
     }
 }
@@ -1742,6 +1754,73 @@ fn extract_raw_mlp_tensors(
     ]
 }
 
+fn extract_raw_hybrid_attn_tensors(
+    layer_idx: usize,
+    raw: &RawTeacherLayerWeights,
+    t_cfg: &LlamaTeacherConfig,
+    window_size: usize,
+) -> Vec<ExtractedTensorF32> {
+    let p = format!("backbone.layers.{layer_idx}");
+    let mut out = Vec::with_capacity(9);
+    out.push((
+        format!("{p}.norm.weight"),
+        vec![raw.input_layernorm.len() as u64],
+        raw.input_layernorm.clone(),
+    ));
+    out.push((
+        format!("{p}.attn.meta"),
+        vec![4],
+        vec![
+            t_cfg.n_heads as f32,
+            t_cfg.n_kv_heads as f32,
+            window_size.max(1) as f32,
+            t_cfg.rope_theta,
+        ],
+    ));
+    out.push((
+        format!("{p}.attn.q_proj.weight"),
+        vec![raw.q_proj_shape[0] as u64, raw.q_proj_shape[1] as u64],
+        raw.q_proj.clone(),
+    ));
+    if let Some(qb) = &raw.q_bias {
+        out.push((format!("{p}.attn.q_proj.bias"), vec![qb.len() as u64], qb.clone()));
+    }
+    out.push((
+        format!("{p}.attn.k_proj.weight"),
+        vec![raw.k_proj_shape[0] as u64, raw.k_proj_shape[1] as u64],
+        raw.k_proj.clone(),
+    ));
+    if let Some(kb) = &raw.k_bias {
+        out.push((format!("{p}.attn.k_proj.bias"), vec![kb.len() as u64], kb.clone()));
+    }
+    out.push((
+        format!("{p}.attn.v_proj.weight"),
+        vec![raw.v_proj_shape[0] as u64, raw.v_proj_shape[1] as u64],
+        raw.v_proj.clone(),
+    ));
+    if let Some(vb) = &raw.v_bias {
+        out.push((format!("{p}.attn.v_proj.bias"), vec![vb.len() as u64], vb.clone()));
+    }
+    out.push((
+        format!("{p}.attn.o_proj.weight"),
+        vec![raw.o_proj_shape[0] as u64, raw.o_proj_shape[1] as u64],
+        raw.o_proj.clone(),
+    ));
+    out
+}
+
+#[inline]
+fn is_hybrid_attn_layer(
+    layer_idx: usize,
+    stage2_start_layer: usize,
+    hybrid_attn_every: usize,
+) -> bool {
+    hybrid_attn_every > 0
+        && layer_idx > 0
+        && (layer_idx + 1).is_multiple_of(hybrid_attn_every)
+        && layer_idx < stage2_start_layer
+}
+
 /// Complete end-to-end pure Rust **Out-of-Core Layer-Wise Streaming MOHAWK** pipeline:
 /// HF Transformer directory (`.safetensors` mmap) → bounded 3-thread pipeline
 /// (`Prefetcher -> GPU Layer-Wise Stage 1 + Multi-Layer Top-K Stage 2 -> Streaming Quantizer/Writer`)
@@ -1798,6 +1877,17 @@ pub fn migrate_hf_transformer_to_bssm(
         tied_embeddings: t_cfg.tied_embeddings,
     };
 
+    let n_layers = t_cfg.n_layers;
+    let stage2_window = if distill_cfg.stage2_kl_steps > 0 {
+        distill_cfg.stage2_layers.clamp(1, n_layers)
+    } else {
+        0
+    };
+    let stage2_start_layer = n_layers.saturating_sub(stage2_window);
+    let attn_window = distill_cfg.attn_window_size.max(1);
+    let has_hybrid_attn = (0..n_layers)
+        .any(|idx| is_hybrid_attn_layer(idx, stage2_start_layer, distill_cfg.hybrid_attn_every));
+
     let mut flags = FLAG_HAS_MLP;
     if reversible {
         flags |= FLAG_REVERSIBLE_COUPLING;
@@ -1805,8 +1895,13 @@ pub fn migrate_hf_transformer_to_bssm(
     if t_cfg.tied_embeddings {
         flags |= FLAG_TIED_EMBEDDINGS;
     }
+    if has_hybrid_attn {
+        flags |= FLAG_HAS_HYBRID_ATTN;
+    }
     let out_cfg = ModelConfig {
-        arch: if reversible {
+        arch: if has_hybrid_attn {
+            ModelArch::HybridMamba2
+        } else if reversible {
             ModelArch::ReversibleMamba2
         } else {
             ModelArch::Mamba2
@@ -1817,12 +1912,16 @@ pub fn migrate_hf_transformer_to_bssm(
         d_state: d_state as u32,
         d_conv: 4,
         expand: 2,
-        n_heads: 1,
+        n_heads: if has_hybrid_attn {
+            t_cfg.n_heads as u32
+        } else {
+            1
+        },
         vocab_size: t_cfg.vocab_size as u32,
         flags,
     };
 
-    // 2 global tensors (embeddings + norm_f) + optional untied lm_head + 14 tensors/layer (10 Mamba + 4 SwiGLU MLP)
+    // 2 global tensors (embeddings + norm_f) + optional untied lm_head + up to 14 tensors/layer
     let max_tensors = 3 + t_cfg.n_layers * 14;
     let mut writer = BssmStreamWriter::create(out_bssm, &out_cfg, max_tensors)?;
 
@@ -1850,14 +1949,7 @@ pub fn migrate_hf_transformer_to_bssm(
     let causal_mask = build_causal_mask::<Wgpu>(eff_len, &device);
     let (rope_cos, rope_sin) =
         build_rope_tables::<Wgpu>(eff_len, t_cfg.head_dim(), t_cfg.rope_theta, &device);
-    let n_layers = t_cfg.n_layers;
     let seq_stride = eff_len * t_cfg.d_model;
-    let stage2_window = if distill_cfg.stage2_kl_steps > 0 {
-        distill_cfg.stage2_layers.clamp(1, n_layers)
-    } else {
-        0
-    };
-    let stage2_start_layer = n_layers.saturating_sub(stage2_window);
 
     let mut stage1_mse_start_sum = 0.0f32;
     let mut stage1_mse_end_sum = 0.0f32;
@@ -1920,6 +2012,83 @@ pub fn migrate_hf_transformer_to_bssm(
                 // Save student input right before the Stage 2 refinement window begins
                 if stage2_window > 0 && layer_idx == stage2_start_layer {
                     stage2_in_cache = Some(h_student_in.clone());
+                }
+
+                // Hybrid GQA Sliding-Window Attention anchor layer (FLAG_HAS_HYBRID_ATTN):
+                // preserve the exact pretrained Transformer self-attention + SwiGLU MLP with
+                // zero distillation error, advance both teacher and student hidden states on
+                // non-autodiff Wgpu, and stream weights directly to `.bssm`.
+                if is_hybrid_attn_layer(layer_idx, stage2_start_layer, distill_cfg.hybrid_attn_every)
+                {
+                    if distill_cfg.stage1_hidden_steps > 0 || distill_cfg.stage2_kl_steps > 0 {
+                        let t_layer = LlamaTeacherLayer::<Wgpu>::from_raw_weights(
+                            &t_cfg,
+                            &raw_teacher,
+                            &device,
+                        )?;
+                        let mut next_teacher = Vec::with_capacity(num_seqs * seq_stride);
+                        let mut next_student = Vec::with_capacity(num_seqs * seq_stride);
+                        for s0 in (0..num_seqs).step_by(mini_bs) {
+                            let s1 = (s0 + mini_bs).min(num_seqs);
+                            let cur_b = s1 - s0;
+                            let t_in = Tensor::<Wgpu, 1>::from_floats(
+                                &h_teacher_in[s0 * seq_stride..s1 * seq_stride],
+                                &device,
+                            )
+                            .reshape([cur_b, eff_len, t_cfg.d_model]);
+                            let t_out = t_layer.forward(t_in, &causal_mask, &rope_cos, &rope_sin);
+                            next_teacher.extend_from_slice(
+                                t_out
+                                    .into_data()
+                                    .as_slice::<f32>()
+                                    .map_err(|e| anyhow!("hybrid teacher {layer_idx} read error: {e:?}"))?,
+                            );
+                            if layer_idx + 1 < n_layers {
+                                let s_in = Tensor::<Wgpu, 1>::from_floats(
+                                    &h_student_in[s0 * seq_stride..s1 * seq_stride],
+                                    &device,
+                                )
+                                .reshape([cur_b, eff_len, t_cfg.d_model]);
+                                let s_out =
+                                    t_layer.forward(s_in, &causal_mask, &rope_cos, &rope_sin);
+                                next_student.extend_from_slice(
+                                    s_out
+                                        .into_data()
+                                        .as_slice::<f32>()
+                                        .map_err(|e| anyhow!("hybrid student {layer_idx} read error: {e:?}"))?,
+                                );
+                            }
+                        }
+                        drop(t_layer);
+                        sync_gpu_wait(&device);
+                        h_teacher_in = next_teacher;
+                        if layer_idx + 1 < n_layers {
+                            h_student_in = next_student;
+                        }
+                    }
+
+                    let mut batch =
+                        extract_raw_hybrid_attn_tensors(layer_idx, &raw_teacher, &t_cfg, attn_window);
+                    batch.extend(extract_raw_mlp_tensors(layer_idx, &raw_teacher));
+                    if layer_idx == n_layers - 1 {
+                        let teacher_norm_w = store.read_1d_f32("model.norm.weight")?;
+                        batch.push((
+                            "backbone.norm_f.weight".to_string(),
+                            vec![t_cfg.d_model as u64],
+                            teacher_norm_w,
+                        ));
+                    }
+                    drop(raw_teacher);
+                    tx_export
+                        .send(batch)
+                        .map_err(|_| anyhow!("writer thread terminated early"))?;
+                    stage1_cos_start_sum += 1.0;
+                    stage1_cos_end_sum += 1.0;
+                    eprintln!(
+                        "[bgust-distill] layer {}/{n_layers} | HYBRID GQA-SWA (preserved exact teacher, W={attn_window}, cos=1.0000)",
+                        layer_idx + 1
+                    );
+                    continue;
                 }
 
                 // 3a. Teacher single-layer forward in mini-batches (with exact RoPE),
@@ -2663,6 +2832,7 @@ mod tests {
             stage2_layers: 2,
             top_k_vocab: 32,
             stage2_lr: Some(1e-2),
+            ..DistillConfig::default()
         };
         let batches = vec![vec![1, 5, 12, 7, 3, 9], vec![2, 8, 4, 15, 6, 11]];
         let report = migrate_hf_transformer_to_bssm(
