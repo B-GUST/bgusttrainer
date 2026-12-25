@@ -1182,6 +1182,20 @@ pub fn transfer_transformer_to_mamba(
 // 3. MOHAWK Progressive Distillation Loop (Hidden MSE -> End-to-End KL + CE)
 // ==========================================
 
+/// Strategy for choosing which layers preserve exact GQA Sliding-Window Attention
+/// (`FLAG_HAS_HYBRID_ATTN`) vs distilling to Mamba-2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum HybridSelectionMode {
+    /// Uniform stride (`layer_idx % hybrid_attn_every == 0`, preserving Layer 0 anchor).
+    #[default]
+    Uniform,
+    /// Mini-PostNAS (Jet-Nemotron / Granite-4 inspired): measures per-layer relative
+    /// teacher attention energy (`||t_attn - h||_rms / ||h||_rms`) in O(1 layer) VRAM,
+    /// locks Layer 0 as anchor, and allocates remaining budget to the highest-energy layers.
+    PostNas,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DistillConfig {
     pub temperature: f32,
@@ -1201,6 +1215,12 @@ pub struct DistillConfig {
     /// (`0` = pure Mamba-2; e.g. `8` = 1:8 Hybrid Mamba-2 + GQA SWA).
     #[serde(default)]
     pub hybrid_attn_every: usize,
+    /// Layer selection policy (`Uniform` stride vs `PostNas` attention-energy ranking).
+    #[serde(default)]
+    pub hybrid_selection: HybridSelectionMode,
+    /// Optional explicit budget of hybrid attention layers (overrides count implied by `hybrid_attn_every`).
+    #[serde(default)]
+    pub hybrid_budget: Option<usize>,
     /// Fixed O(1) circular sliding-window KV cache length for preserved hybrid layers.
     #[serde(default = "default_attn_window_size")]
     pub attn_window_size: usize,
@@ -1249,6 +1269,8 @@ impl Default for DistillConfig {
             top_k_vocab: default_top_k_vocab(),
             stage2_lr: None,
             hybrid_attn_every: 0,
+            hybrid_selection: HybridSelectionMode::Uniform,
+            hybrid_budget: None,
             attn_window_size: default_attn_window_size(),
             grad_accum_steps: default_grad_accum_steps(),
             resume_dir: None,
@@ -1270,6 +1292,8 @@ pub struct DistillReport {
     pub kl_end: f32,
     pub teacher_top1_agreement: f32,
     pub teacher_top5_agreement: f32,
+    #[serde(default)]
+    pub hybrid_layers: Vec<usize>,
 }
 
 fn cosine_lr(base_lr: f64, step: usize, total_steps: usize) -> f64 {
@@ -1643,6 +1667,7 @@ fn run_mohawk_stages(
             kl_end,
             teacher_top1_agreement: 0.0,
             teacher_top5_agreement: 0.0,
+            hybrid_layers: Vec::new(),
         },
     ))
 }
@@ -1848,6 +1873,98 @@ fn is_hybrid_attn_layer(
     layer_idx.is_multiple_of(hybrid_attn_every) && layer_idx < stage2_start_layer
 }
 
+/// Deterministic mini-PostNAS layer selector: locks Layer 0 as mandatory anchor
+/// (when `budget >= 1`) and assigns the remaining `budget - 1` slots to the layers
+/// with the highest measured teacher attention-energy / induction sensitivity scores.
+pub fn pick_topk_hybrid_layers(scores: &[(usize, f32)], budget: usize) -> BTreeSet<usize> {
+    let mut selected = BTreeSet::new();
+    if budget == 0 || scores.is_empty() {
+        return selected;
+    }
+    if scores.iter().any(|&(idx, _)| idx == 0) {
+        selected.insert(0);
+    }
+    let remaining = budget.saturating_sub(selected.len());
+    if remaining == 0 {
+        return selected;
+    }
+    let mut candidates: Vec<(usize, f32)> = scores
+        .iter()
+        .copied()
+        .filter(|(idx, _)| !selected.contains(idx))
+        .collect();
+    candidates.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    for (idx, _) in candidates.into_iter().take(remaining) {
+        selected.insert(idx);
+    }
+    selected
+}
+
+/// Compute per-layer teacher relative attention energy (`||t_attn - h||_rms / ||h||_rms`)
+/// in strict `O(1 layer)` VRAM over a small probe subset (`<= 4` sequences) for mini-PostNAS.
+#[allow(clippy::too_many_arguments)]
+fn probe_teacher_attention_energy(
+    store: &LazySafetensorsStore,
+    t_cfg: &LlamaTeacherConfig,
+    h_init: &[f32],
+    num_seqs: usize,
+    eff_len: usize,
+    stage2_start_layer: usize,
+    causal_mask: &Tensor<Wgpu, 4>,
+    rope_cos: &Tensor<Wgpu, 4>,
+    rope_sin: &Tensor<Wgpu, 4>,
+    device: &WgpuDevice,
+) -> Result<Vec<(usize, f32)>> {
+    let probe_seqs = num_seqs.min(4).max(1);
+    let seq_stride = eff_len * t_cfg.d_model;
+    let mut h_probe = h_init[..probe_seqs * seq_stride].to_vec();
+    let mut scores = Vec::with_capacity(stage2_start_layer);
+
+    for layer_idx in 0..stage2_start_layer {
+        let raw_teacher = load_raw_teacher_layer(store, layer_idx)?;
+        let t_layer = LlamaTeacherLayer::<Wgpu>::from_raw_weights(t_cfg, &raw_teacher, device)?;
+
+        let h_in = Tensor::<Wgpu, 1>::from_floats(h_probe.as_slice(), device)
+            .reshape([probe_seqs, eff_len, t_cfg.d_model]);
+        let t_attn = t_layer.forward_attn_only(h_in.clone(), causal_mask, rope_cos, rope_sin);
+
+        let delta_rms: f32 = (t_attn.clone() - h_in.clone())
+            .powf_scalar(2.0)
+            .mean()
+            .sqrt()
+            .into_scalar()
+            .elem();
+        let in_rms: f32 = h_in
+            .powf_scalar(2.0)
+            .mean()
+            .sqrt()
+            .into_scalar()
+            .elem();
+        let energy = if delta_rms.is_finite() && in_rms.is_finite() {
+            delta_rms / (in_rms + 1e-5)
+        } else {
+            0.0
+        };
+        scores.push((layer_idx, energy));
+
+        if layer_idx + 1 < stage2_start_layer {
+            let h_next = t_layer.forward_mlp_only(t_attn);
+            h_probe = h_next
+                .into_data()
+                .as_slice::<f32>()
+                .map_err(|e| anyhow!("postnas probe layer {layer_idx} readback error: {e:?}"))?
+                .to_vec();
+        }
+        drop(t_layer);
+        sync_gpu_wait(device);
+    }
+
+    Ok(scores)
+}
+
 /// Complete end-to-end pure Rust **Out-of-Core Layer-Wise Streaming MOHAWK** pipeline:
 /// HF Transformer directory (`.safetensors` mmap) → bounded 3-thread pipeline
 /// (`Prefetcher -> GPU Layer-Wise Stage 1 + Multi-Layer Top-K Stage 2 -> Streaming Quantizer/Writer`)
@@ -1915,8 +2032,79 @@ pub fn migrate_hf_transformer_to_bssm(
     };
     let stage2_start_layer = n_layers.saturating_sub(stage2_window);
     let attn_window = distill_cfg.attn_window_size.max(1);
-    let has_hybrid_attn = (0..n_layers)
-        .any(|idx| is_hybrid_attn_layer(idx, stage2_start_layer, distill_cfg.hybrid_attn_every));
+
+    // 1. Lookup ONLY the calibration token rows from mmap (< few MiB, never loads full vocab to GPU)
+    let (emb_cols, h_init) = store.read_2d_rows_f32("model.embed_tokens.weight", &flat_in)?;
+    ensure!(
+        emb_cols == t_cfg.d_model,
+        "embed_tokens cols ({emb_cols}) != d_model ({})",
+        t_cfg.d_model
+    );
+
+    let device = WgpuDevice::default();
+    let causal_mask = build_causal_mask::<Wgpu>(eff_len, &device);
+    let (rope_cos, rope_sin) =
+        build_rope_tables::<Wgpu>(eff_len, t_cfg.head_dim(), t_cfg.rope_theta, &device);
+
+    // Resolve exact hybrid attention layer set (Uniform stride vs mini-PostNAS attention-energy probe)
+    let uniform_hybrid_layers: BTreeSet<usize> = (0..stage2_start_layer)
+        .filter(|&idx| is_hybrid_attn_layer(idx, stage2_start_layer, distill_cfg.hybrid_attn_every))
+        .collect();
+    let target_hybrid_budget = distill_cfg
+        .hybrid_budget
+        .map(|b| b.min(stage2_start_layer))
+        .unwrap_or_else(|| uniform_hybrid_layers.len());
+
+    let hybrid_layer_set: BTreeSet<usize> = match distill_cfg.hybrid_selection {
+        HybridSelectionMode::Uniform => {
+            if distill_cfg.hybrid_budget.is_some() && target_hybrid_budget != uniform_hybrid_layers.len() {
+                // Evenly spaced layers with Layer 0 anchor matching explicit budget
+                let mut set = BTreeSet::new();
+                if target_hybrid_budget > 0 && stage2_start_layer > 0 {
+                    for slot in 0..target_hybrid_budget {
+                        let idx = (slot * stage2_start_layer) / target_hybrid_budget;
+                        set.insert(idx);
+                    }
+                }
+                set
+            } else {
+                uniform_hybrid_layers
+            }
+        }
+        HybridSelectionMode::PostNas => {
+            if target_hybrid_budget == 0 {
+                BTreeSet::new()
+            } else if target_hybrid_budget >= stage2_start_layer {
+                (0..stage2_start_layer).collect()
+            } else {
+                let scores = probe_teacher_attention_energy(
+                    &store,
+                    &t_cfg,
+                    &h_init,
+                    num_seqs,
+                    eff_len,
+                    stage2_start_layer,
+                    &causal_mask,
+                    &rope_cos,
+                    &rope_sin,
+                    &device,
+                )?;
+                let chosen = pick_topk_hybrid_layers(&scores, target_hybrid_budget);
+                eprintln!(
+                    "[bgust-distill] mini-PostNAS selected {} hybrid layers: {:?} (top scores: {:?})",
+                    chosen.len(),
+                    chosen,
+                    scores
+                        .iter()
+                        .filter(|(idx, _)| chosen.contains(idx))
+                        .map(|(idx, sc)| (*idx, (sc * 1000.0).round() / 1000.0))
+                        .collect::<Vec<_>>()
+                );
+                chosen
+            }
+        }
+    };
+    let has_hybrid_attn = !hybrid_layer_set.is_empty();
 
     let mut flags = FLAG_HAS_MLP;
     if reversible {
@@ -1955,7 +2143,7 @@ pub fn migrate_hf_transformer_to_bssm(
     let max_tensors = 3 + t_cfg.n_layers * 14;
     let mut writer = BssmStreamWriter::create(out_bssm, &out_cfg, max_tensors)?;
 
-    // 1. Stream embeddings (and optional untied lm_head) directly mmap -> quantize -> disk,
+    // 2. Stream embeddings (and optional untied lm_head) directly mmap -> quantize -> disk,
     //    then immediately drop the buffer before starting GPU distillation.
     store.stream_2d_to_bssm(
         "model.embed_tokens.weight",
@@ -1967,18 +2155,6 @@ pub fn migrate_hf_transformer_to_bssm(
         store.stream_2d_to_bssm("lm_head.weight", "lm_head.weight", target_quant, &mut writer)?;
     }
 
-    // 2. Lookup ONLY the calibration token rows from mmap (< few MiB, never loads full vocab to GPU)
-    let (emb_cols, h_init) = store.read_2d_rows_f32("model.embed_tokens.weight", &flat_in)?;
-    ensure!(
-        emb_cols == t_cfg.d_model,
-        "embed_tokens cols ({emb_cols}) != d_model ({})",
-        t_cfg.d_model
-    );
-
-    let device = WgpuDevice::default();
-    let causal_mask = build_causal_mask::<Wgpu>(eff_len, &device);
-    let (rope_cos, rope_sin) =
-        build_rope_tables::<Wgpu>(eff_len, t_cfg.head_dim(), t_cfg.rope_theta, &device);
     let seq_stride = eff_len * t_cfg.d_model;
 
     let mut stage1_mse_start_sum = 0.0f32;
@@ -2089,8 +2265,7 @@ pub fn migrate_hf_transformer_to_bssm(
                 // preserve the exact pretrained Transformer self-attention + SwiGLU MLP with
                 // zero distillation error, advance both teacher and student hidden states on
                 // non-autodiff Wgpu, and stream weights directly to `.bssm`.
-                if is_hybrid_attn_layer(layer_idx, stage2_start_layer, distill_cfg.hybrid_attn_every)
-                {
+                if hybrid_layer_set.contains(&layer_idx) {
                     if distill_cfg.stage1_hidden_steps > 0 || distill_cfg.stage2_kl_steps > 0 {
                         let t_layer = LlamaTeacherLayer::<Wgpu>::from_raw_weights(
                             &t_cfg,
@@ -2792,6 +2967,7 @@ pub fn migrate_hf_transformer_to_bssm(
         kl_end,
         teacher_top1_agreement,
         teacher_top5_agreement,
+        hybrid_layers: hybrid_layer_set.into_iter().collect(),
     })
 }
 
@@ -3094,5 +3270,26 @@ mod tests {
         let pos3 = &rot_vals[24..32];
         let diff: f32 = pos0.iter().zip(pos3.iter()).map(|(a, b)| (a - b).abs()).sum();
         assert!(diff > 0.5, "RoPE must differentiate token positions (diff={diff})");
+    }
+
+    #[test]
+    fn postnas_locks_layer_zero_and_picks_highest_energy_layers() {
+        let scores = vec![
+            (0, 0.10),
+            (1, 0.25),
+            (2, 0.95),
+            (3, 0.40),
+            (4, 0.85),
+            (5, 0.15),
+        ];
+        let picked = pick_topk_hybrid_layers(&scores, 3);
+        let picked_vec: Vec<usize> = picked.into_iter().collect();
+        assert_eq!(picked_vec, vec![0, 2, 4]);
+
+        assert!(pick_topk_hybrid_layers(&scores, 0).is_empty());
+        assert_eq!(
+            pick_topk_hybrid_layers(&scores, 1).into_iter().collect::<Vec<_>>(),
+            vec![0]
+        );
     }
 }

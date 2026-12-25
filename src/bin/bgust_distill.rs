@@ -2,7 +2,7 @@ use anyhow::{anyhow, Result};
 use bgustrainer::corpus::{load_corpus_from_path, CorpusConfig, LoadedCorpus};
 use bgustrainer::distill::{
     distill_transformer_to_mamba, migrate_hf_transformer_to_bssm, DistillConfig, DistillReport,
-    LlamaTeacher, LlamaTeacherConfig,
+    HybridSelectionMode, LlamaTeacher, LlamaTeacherConfig,
 };
 use bgustrainer::mamba_ssm::SsmLmConfig;
 use bgustrainer::mlflow::MlflowClient;
@@ -16,6 +16,21 @@ use clap::{Parser, ValueEnum};
 use std::path::PathBuf;
 use std::time::Instant;
 use tokenizers::Tokenizer;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum HybridSelectionArg {
+    Uniform,
+    Postnas,
+}
+
+impl From<HybridSelectionArg> for HybridSelectionMode {
+    fn from(v: HybridSelectionArg) -> Self {
+        match v {
+            HybridSelectionArg::Uniform => HybridSelectionMode::Uniform,
+            HybridSelectionArg::Postnas => HybridSelectionMode::PostNas,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum QuantArg {
@@ -136,6 +151,14 @@ struct Cli {
     /// Preserve 1 exact GQA Sliding-Window Attention layer every N layers (`0` = pure Mamba-2, `8` = 1:8 hybrid).
     #[arg(long, default_value_t = 0)]
     hybrid_attn_every: usize,
+
+    /// Hybrid attention layer selection strategy (`uniform` stride vs `postnas` attention-energy ranking).
+    #[arg(long, value_enum, default_value_t = HybridSelectionArg::Uniform)]
+    hybrid_selection: HybridSelectionArg,
+
+    /// Optional explicit count of hybrid attention layers to preserve (overrides count implied by `--hybrid-attn-every`).
+    #[arg(long)]
+    hybrid_budget: Option<usize>,
 
     /// Fixed O(1) sliding-window KV cache size for preserved hybrid attention layers.
     #[arg(long, default_value_t = 512)]
@@ -334,6 +357,8 @@ fn main() -> Result<()> {
         top_k_vocab: cli.topk,
         stage2_lr,
         hybrid_attn_every: cli.hybrid_attn_every,
+        hybrid_selection: cli.hybrid_selection.into(),
+        hybrid_budget: cli.hybrid_budget,
         attn_window_size: cli.attn_window,
         grad_accum_steps: cli.grad_accum.max(1),
         resume_dir: cli.resume_dir.clone(),
