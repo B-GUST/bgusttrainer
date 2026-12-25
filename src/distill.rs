@@ -1837,10 +1837,15 @@ fn is_hybrid_attn_layer(
     stage2_start_layer: usize,
     hybrid_attn_every: usize,
 ) -> bool {
-    hybrid_attn_every > 0
-        && layer_idx > 0
-        && (layer_idx + 1).is_multiple_of(hybrid_attn_every)
-        && layer_idx < stage2_start_layer
+    if hybrid_attn_every == 0 {
+        return false;
+    }
+    if hybrid_attn_every == 1 {
+        return layer_idx < stage2_start_layer;
+    }
+    // Preserve Layer 0 (critical embedding -> attention-sink anchor, as in Jamba/Nemotron-H)
+    // and every N-th layer strictly before the Stage 2 Mamba refinement tail.
+    layer_idx.is_multiple_of(hybrid_attn_every) && layer_idx < stage2_start_layer
 }
 
 /// Complete end-to-end pure Rust **Out-of-Core Layer-Wise Streaming MOHAWK** pipeline:
