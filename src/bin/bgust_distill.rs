@@ -1,13 +1,13 @@
 use anyhow::{anyhow, Result};
-use bgustrainer::corpus::{load_corpus_from_path, CorpusConfig, LoadedCorpus};
-use bgustrainer::distill::{
+use bgusttrainer::corpus::{load_corpus_from_path, CorpusConfig, LoadedCorpus};
+use bgusttrainer::distill::{
     distill_transformer_to_mamba, migrate_hf_transformer_to_bssm, DistillConfig, DistillReport,
     HybridSelectionMode, LlamaTeacher, LlamaTeacherConfig,
 };
-use bgustrainer::mamba_ssm::SsmLmConfig;
-use bgustrainer::mlflow::MlflowClient;
-use bgustrainer::s3::upload_artifact_to_s3;
-use bgustrainer::surreal_mlops::{
+use bgusttrainer::mamba_ssm::SsmLmConfig;
+use bgusttrainer::mlflow::MlflowClient;
+use bgusttrainer::s3::upload_artifact_to_s3;
+use bgusttrainer::surreal_mlops::{
     git_sha_from_env, sha256_hex, DistillRunInput, SurrealMlopsClient,
 };
 use bgustssm::{quantize_bssm_file, BssmFile, DType, MambaModel};

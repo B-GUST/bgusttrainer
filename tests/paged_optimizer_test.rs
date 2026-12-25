@@ -1,4 +1,4 @@
-use bgustrainer::paged_optimizer::PagedOptimizerStore;
+use bgusttrainer::paged_optimizer::PagedOptimizerStore;
 
 #[test]
 fn test_paged_optimizer_adamw_step() {

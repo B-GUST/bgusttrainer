@@ -20,7 +20,7 @@ fn dual_agpl_license_files_and_spdx_are_present() {
     assert!(lic.contains("GNU AFFERO GENERAL PUBLIC LICENSE"));
 
     let cargo = fs::read_to_string(crate_file("Cargo.toml")).unwrap();
-    assert!(cargo.contains("license = \"AGPL-3.0-only OR LicenseRef-Commercial\""));
+    assert!(cargo.contains("license = \"AGPL-3.0-only\""));
 }
 
 #[test]

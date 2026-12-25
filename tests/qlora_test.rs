@@ -1,4 +1,4 @@
-use bgustrainer::qlora_manual_autograd::{QLoraAdapter, run_qlora_step};
+use bgusttrainer::qlora_manual_autograd::{QLoraAdapter, run_qlora_step};
 
 #[test]
 fn test_qlora_manual_autograd_step() {
