@@ -4,6 +4,7 @@ pub mod checkpoint;
 pub mod corpus;
 pub mod distill;
 pub mod lego;
+pub mod mamba_rl;
 pub mod mamba_ssm;
 pub mod mlflow;
 pub mod model;
